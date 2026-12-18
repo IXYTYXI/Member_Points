@@ -1,0 +1,24 @@
+[Unit]
+Description=WeCom session archive: sync yesterday 07:00–today 07:00 (Asia/Shanghai) videos to Feishu Bitable
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@INSTALL_ROOT@
+# 时间窗在脚本内按 Asia/Shanghai 计算；此处保证子进程默认时区一致
+Environment=TZ=Asia/Shanghai
+Environment=WECOM_VIDEO_SYNC_SCHED_HOUR=7
+# 即便将来 ExecStart 直跑 python，也避免 systemd 下 stdout 长时间无日志
+Environment=PYTHONUNBUFFERED=1
+# 用 bash 显式调用，避免 git 检出后未 chmod +x 导致 203/EXEC
+ExecStart=/bin/bash @INSTALL_ROOT@/scripts/wecom_video_sync_daily.sh
+SyslogIdentifier=wecom-video-sync-feishu
+# 业务日志由脚本内 tee 写入 @INSTALL_ROOT@/logs/wecom_video_sync.log，stdout/stderr 仍供 journalctl 查看
+
+# 建议专用账户，并保证可读 .env、私钥、SDK so，可写状态文件与日志目录
+# User=wecom
+# Group=wecom
+
+[Install]
+WantedBy=multi-user.target

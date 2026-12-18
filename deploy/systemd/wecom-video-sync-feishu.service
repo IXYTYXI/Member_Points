@@ -1,0 +1,26 @@
+# oneshot：执行 scripts/wecom_video_sync_daily.sh → main.py sync-videos-feishu
+# 日志：logs/wecom_video_sync.log + journalctl -u wecom-video-sync-feishu.service
+# 脚本须有可执行权限（chmod +x），否则 203/EXEC
+
+[Unit]
+Description=WeCom session archive: sync yesterday 07:00–today 07:00 (Asia/Shanghai) videos to Feishu Bitable
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/vonjan/program/wechat_qiye/get_qiwei_message
+Environment=TZ=Asia/Shanghai
+Environment=WECOM_VIDEO_SYNC_SCHED_HOUR=7
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/bin/bash /data/vonjan/program/wechat_qiye/get_qiwei_message/scripts/wecom_video_sync_daily.sh
+SyslogIdentifier=wecom-video-sync-feishu
+# 业务日志：脚本内 tee → logs/wecom_video_sync.log；journalctl 亦可看 stdout/stderr
+
+# User=wecom
+# Group=wecom
+# StandardOutput=append:/var/log/wecom_video_sync.log
+# StandardError=append:/var/log/wecom_video_sync.log
+
+[Install]
+WantedBy=multi-user.target

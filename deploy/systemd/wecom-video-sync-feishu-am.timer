@@ -1,0 +1,15 @@
+# 上午定时：每日上海 09:05 触发一次 oneshot service（业务时间窗见 wecom_video_sync_morning.sh）
+# 安装：scripts/install-wecom-video-sync-systemd.sh
+# 查看：systemctl list-timers wecom-video-sync-feishu-am.timer
+
+[Unit]
+Description=Daily 09:05 Asia/Shanghai — WeCom video sync to Feishu (today 07:00–09:00)
+
+[Timer]
+# 中国无夏令时：上海 09:05 = 当日 UTC 01:05。用 UTC 触发避免旧版 systemd 不支持 OnCalendar 里写时区。
+OnCalendar=*-*-* 01:05:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

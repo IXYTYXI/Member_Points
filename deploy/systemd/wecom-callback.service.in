@@ -1,0 +1,19 @@
+[Unit]
+Description=WeCom session archive callback (uvicorn /wechat)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@INSTALL_ROOT@
+# 监听地址/端口与 scripts/run_callback_server.sh 一致（从 .env 的 WECOM_CALLBACK_BIND_* 读取，默认 50175）
+ExecStart=@INSTALL_ROOT@/scripts/run_callback_server.sh
+Restart=on-failure
+RestartSec=5
+
+# 建议改为专用系统用户，并保证该用户可读 .env
+# User=www-data
+# Group=www-data
+
+[Install]
+WantedBy=multi-user.target

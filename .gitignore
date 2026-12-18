@@ -1,0 +1,19 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.wecom_video_sync_state.json
+.wecom_room_message_sync_state.json
+.feishu-batch-*.json
+logs/
+# 真实 roomid/群名、sender/昵称勿入库；用 *.example.tsv 为模板本地复制
+config/room_name_map.tsv
+config/room_name_map_*.tsv
+config/sender_name_map.tsv
+config/keyword_watch.txt
+# docs 下为真实人员/群清单（PII），勿入库
+docs/*.tsv
+*.dump
+media_archive/

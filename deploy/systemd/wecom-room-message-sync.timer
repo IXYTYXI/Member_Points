@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily 18:00 Asia/Shanghai — Zhou-teacher group messages to Feishu
+
+[Timer]
+# 上海 18:00 = UTC 10:00。用 UTC 避免旧版 systemd 的 OnCalendar 时区问题。
+OnCalendar=*-*-* 10:00:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,4 @@
+# sender_id<TAB>sender_name
+# 复制为 sender_name_map.tsv 后按需填写（真实映射勿提交到公开仓库）
+wmcExampleSenderIdReplaceMe001	示例昵称甲
+wmcExampleSenderIdReplaceMe002	示例昵称乙

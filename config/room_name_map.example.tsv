@@ -1,0 +1,4 @@
+# roomid<TAB>room_name
+# 复制为 room_name_map.tsv 后按需填写（真实映射勿提交到公开仓库）
+wrcExampleRoomIdReplaceMe001	示例群名 A
+wrcExampleRoomIdReplaceMe002	示例群名 B

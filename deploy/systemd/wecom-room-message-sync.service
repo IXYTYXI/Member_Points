@@ -1,0 +1,15 @@
+[Unit]
+Description=Sync Zhou-teacher group messages to Feishu Bitable
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/vonjan/program/wechat_qiye/get_qiwei_message
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/bin/bash /data/vonjan/program/wechat_qiye/get_qiwei_message/scripts/wecom_room_message_sync_daily.sh
+SyslogIdentifier=wecom-room-message-sync
+
+[Install]
+WantedBy=multi-user.target

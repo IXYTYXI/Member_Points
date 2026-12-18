@@ -1,0 +1,27 @@
+# 合并到已有 listen 443 ssl 且 server_name api.lab.yc345.tv; 的 server { } 内
+#（可与「华为 OAuth 回调」等其它 location 并存）。
+# 本机常见文件：/etc/nginx/sites-available/api-lab-huawei.conf（若未加 location /wechat，企业微信校验会 404）。
+#
+# HTTPS：对外由 nginx 的 443 + 证书终止 TLS，企业微信访问的是 https://api.lab.../wechat。
+# 本机反代到 uvicorn 仍用 http://127.0.0.1:50175（回环，无需再给 uvicorn 配证书）。
+# 若尚无 443 站点，可参考同目录 nginx-api-lab-https-server.example.conf 整站示例。
+#
+# 现象对照：
+#   curl -I https://api.lab.yc345.tv/wechat → nginx 404：本段尚未合并或未 reload。
+#   curl -I http://127.0.0.1:50175/wechat → 连接被拒绝：先起回调进程（见 README）。
+#
+# 后端：本机 uvicorn 监听 127.0.0.1:50175，路径 /wechat
+# 企业微信后台 URL：https://api.lab.yc345.tv/wechat
+
+location /wechat {
+    proxy_pass http://127.0.0.1:50175/wechat;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 60s;
+    proxy_send_timeout 60s;
+    proxy_read_timeout 60s;
+    client_max_body_size 10m;
+}
