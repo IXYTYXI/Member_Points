@@ -18,7 +18,8 @@ from zoneinfo import ZoneInfo
 from member_points.engine import PointsEngine
 from member_points.matcher import evaluate_message_against_templates
 from member_points.models import (
-    ManualStatus,
+    ACTION_REQUIRED_MEDIA_TYPES,
+    ActionType,
     MediaItem,
     RawMessage,
     RoomConfig,
@@ -30,6 +31,7 @@ from wecom_msgaudit.video_feishu_sync import _msgtime_to_ms, _room_info
 TZ_SH = ZoneInfo("Asia/Shanghai")
 
 CURSOR_WECOM_SEQ = "wecom_member_points_seq"
+MEDIA_RETENTION_DAYS = 14
 
 # (room_id, sender_id) -> (wx_name, group_nickname)
 SenderResolverFn = Callable[[str, str], tuple[str, str]]
@@ -154,7 +156,7 @@ class LocalMediaArchiver:
         downloader: MediaDownloaderFn | None = None,
         *,
         archive_videos: bool = False,
-        retention_days: int = 14,
+        retention_days: int = MEDIA_RETENTION_DAYS,
     ) -> None:
         self.base_dir = base_dir
         self.downloader = downloader
@@ -381,8 +383,20 @@ class ArchiveIngestor:
             "media_merged": 0,
             "revokes_handled": 0,
             "skipped_internal": 0,
+            "recovered_raw_messages": 0,
             "last_seq": cur_seq,
         }
+
+        if not dry_run:
+            active_rooms = self.repo.get_active_rooms()
+            for raw_msg in self.repo.list_unfinished_raw_messages():
+                room = active_rooms.get(raw_msg.room_id)
+                if room is None:
+                    continue
+                result = self.process_raw_message(raw_msg, room, recover=True, reference_date=reference_date)
+                if result:
+                    stats[result] += 1
+                stats["recovered_raw_messages"] += 1
 
         while stats["batches"] < max_batches:
             stats["batches"] += 1
@@ -444,184 +458,188 @@ class ArchiveIngestor:
             msgid = str(dec.get("msgid") or "").strip()
             if not msgid:
                 continue
-            # 幂等去重：已入库的消息不重复处理
-            if self.repo.get_raw_message(msgid) is not None:
-                continue
+            existing = self.repo.get_raw_message(msgid)
+            if existing is not None:
+                if existing.process_status != "pending":
+                    if existing.process_status not in ("matched", "merged_media"):
+                        continue
+                    if self.repo.get_checkin_by_message(msgid) is not None:
+                        continue
+                room = active_rooms.get(existing.room_id)
+                if room is None:
+                    continue
+                result = self.process_raw_message(existing, room, recover=True, reference_date=reference_date)
+            else:
+                room_id, dec_room_name = _room_info(dec)
+                if not room_id or room_id not in active_rooms:
+                    continue
+                room = active_rooms[room_id]
 
-            room_id, dec_room_name = _room_info(dec)
-            if not room_id or room_id not in active_rooms:
-                continue
-            room = active_rooms[room_id]
+                sender_id = str(dec.get("from") or "").strip()
+                if sender_id and self.is_internal_sender and self.is_internal_sender(room_id, sender_id):
+                    counts["skipped_internal"] += 1
+                    continue
 
-            sender_id = str(dec.get("from") or "").strip()
-            if sender_id and self.is_internal_sender and self.is_internal_sender(room_id, sender_id):
-                counts["skipped_internal"] += 1
-                continue
-
-            mt_ms = _msgtime_to_ms(dec.get("msgtime"))
-            msg_dt = (
-                datetime.fromtimestamp(mt_ms / 1000.0, tz=TZ_SH)
-                if mt_ms is not None
-                else datetime.now(TZ_SH)
-            )
-            biz_date = msg_dt.astimezone(TZ_SH).date()
-            msgtype = str(dec.get("msgtype") or "").strip().lower()
-
-            wx_name, group_nick = ("", "")
-            if self.resolve_sender and sender_id:
-                wx_name, group_nick = self.resolve_sender(room_id, sender_id)
-
-            rname = room.room_name or dec_room_name
-            counts["room_messages"] += 1
-
-            # 1. 处理撤回消息 (revoke)
-            if msgtype == "revoke":
-                rev_body = dec.get("revoke")
-                pre_msgid = (
-                    str(rev_body.get("pre_msgid") or "").strip()
-                    if isinstance(rev_body, dict)
-                    else ""
+                mt_ms = _msgtime_to_ms(dec.get("msgtime"))
+                msg_dt = (
+                    datetime.fromtimestamp(mt_ms / 1000.0, tz=TZ_SH)
+                    if mt_ms is not None
+                    else datetime.now(TZ_SH)
                 )
-                raw_rev = RawMessage(
+                biz_date = msg_dt.astimezone(TZ_SH).date()
+                msgtype = str(dec.get("msgtype") or "").strip().lower()
+                wx_name, group_nick = ("", "")
+                if self.resolve_sender and sender_id:
+                    wx_name, group_nick = self.resolve_sender(room_id, sender_id)
+
+                text = extract_message_text(dec) if msgtype != "revoke" else ""
+                media_items = extract_media_items_from_decrypted(dec) if msgtype != "revoke" else []
+                if self.archiver and media_items:
+                    media_items = [self.archiver.archive_media(m, biz_date) for m in media_items]
+
+                raw_msg = RawMessage(
                     msgid=msgid,
                     seq=seq,
                     room_id=room_id,
-                    room_name=rname,
+                    room_name=room.room_name or dec_room_name,
                     sender_id=sender_id,
                     sender_wx_name=wx_name,
                     sender_group_nick=group_nick,
                     msg_type=msgtype,
                     msg_time=msg_dt,
                     biz_date=biz_date,
-                    process_status="ignored",
+                    text_content=text,
+                    media_items=media_items,
                     raw_payload=dec,
                 )
-                self.repo.save_raw_message(raw_rev)
-                if pre_msgid:
-                    affected = self.engine.handle_message_revoke(
-                        target_msgid=pre_msgid,
-                        revoke_msgid=msgid,
-                        revoked_at=msg_dt,
-                        reference_date=reference_date,
-                    )
-                    if affected is not None:
-                        counts["revokes_handled"] += 1
-                continue
+                result = self.process_raw_message(raw_msg, room, reference_date=reference_date)
+            counts["room_messages"] += 1
+            if result:
+                counts[result] += 1
 
-            # 2. 提取正文与媒体并永久归档媒体文件
-            text = extract_message_text(dec)
-            media_items = extract_media_items_from_decrypted(dec)
-            if self.archiver and media_items:
-                media_items = [
-                    self.archiver.archive_media(m, biz_date) for m in media_items
-                ]
+        return counts
 
-            raw_msg = RawMessage(
-                msgid=msgid,
-                seq=seq,
-                room_id=room_id,
-                room_name=rname,
-                sender_id=sender_id,
-                sender_wx_name=wx_name,
-                sender_group_nick=group_nick,
-                msg_type=msgtype,
-                msg_time=msg_dt,
-                biz_date=biz_date,
-                text_content=text,
-                media_items=media_items,
-                process_status="pending",
-                raw_payload=dec,
-            )
+    def process_raw_message(
+        self,
+        raw_msg: RawMessage,
+        room: RoomConfig,
+        *,
+        recover: bool = False,
+        reference_date: date | None = None,
+    ) -> str | None:
+        """先持久化原文，计分、审计、汇总及完成状态在同一事务内提交。"""
+        if not recover:
+            raw_msg.process_status = "pending"
+            self.repo.save_raw_message(raw_msg)
 
-            parent, identity_unverified = self.engine.upsert_parent_from_message(
-                raw_msg, room
-            )
+        with self.repo.transaction():
+            if recover:
+                linked = self.repo.get_checkin_by_message(raw_msg.msgid)
+                if linked is not None:
+                    # 兼容旧版本已写明细、但尚未刷新汇总或完成状态的消息。
+                    self.engine.recalculate_parent_summary(linked.parent_id, reference_date=reference_date)
+                    merged_media = linked.primary_msgid != raw_msg.msgid and bool(raw_msg.media_items)
+                    raw_msg.process_status = "merged_media" if merged_media else "matched"
+                    self.repo.save_raw_message(raw_msg)
+                    return "checkins_created_or_updated"
 
-            # 3. 同日待配对 FIFO 合并 + 对称时间窗多视频追加合并
-            # 覆盖真实微信群高频场景：
-            # - 视频转圈上传导致 seq 在后但客户端 msg_time 早 1~5 秒（时间戳倒挂）
-            # - 大视频上传耗时 4~30 分钟，或先发视频隔 1 小时才引用补发打卡文字
-            # - 家长连发 N 条打卡文字后，再依次上传 N 个说题视频（按 FIFO 一一配对）
-            # - 家长发 1 条打卡文字后，紧接着连发 2 个不同视频（对称时间窗追加为 20 分）
+            if raw_msg.is_revoked:
+                raw_msg.process_status = "ignored"
+                self.repo.save_raw_message(raw_msg)
+                return None
+
+            if raw_msg.msg_type == "revoke":
+                rev_body = raw_msg.raw_payload.get("revoke")
+                pre_msgid = str(rev_body.get("pre_msgid") or "").strip() if isinstance(rev_body, dict) else ""
+                affected = self.engine.handle_message_revoke(
+                    target_msgid=pre_msgid,
+                    revoke_msgid=raw_msg.msgid,
+                    revoked_at=raw_msg.msg_time,
+                    reference_date=reference_date,
+                ) if pre_msgid else None
+                raw_msg.process_status = "ignored"
+                self.repo.save_raw_message(raw_msg)
+                return "revokes_handled" if affected is not None else None
+
+            parent, identity_unverified = self.engine.upsert_parent_from_message(raw_msg, room)
+            text = raw_msg.text_content
+            media_items = raw_msg.media_items
+            msg_dt = raw_msg.msg_time
+            target_rec = None
+
+            # 同日 FIFO 配对，兼容延迟上传及客户端时间戳倒挂。
             if not identity_unverified:
                 if not text and media_items:
+                    media_types = {item.media_type for item in media_items}
                     target_rec = self.repo.find_unpaired_checkin_same_day(
-                        room_id=room_id,
+                        room_id=room.room_id,
                         parent_id=parent.parent_id,
-                        biz_date=biz_date,
+                        biz_date=raw_msg.biz_date,
                         need_media=True,
+                        media_types=media_types,
                     )
                     if target_rec is None and self.merge_window.total_seconds() > 0:
+                        allowed_actions = {
+                            action
+                            for action in ActionType.LABELS
+                            if action not in ACTION_REQUIRED_MEDIA_TYPES
+                            or ACTION_REQUIRED_MEDIA_TYPES[action] in media_types
+                        }
                         target_rec = self.repo.find_recent_checkin_in_window(
-                            room_id=room_id,
+                            room_id=room.room_id,
                             parent_id=parent.parent_id,
                             window_start=msg_dt - self.merge_window,
                             window_end=msg_dt + self.merge_window,
+                            allowed_action_types=allowed_actions,
                         )
-                    if target_rec is not None:
-                        raw_msg.process_status = "merged_media"
-                        self.repo.save_raw_message(raw_msg)
-                        self.engine.evaluate_and_record_checkin(
-                            msg=raw_msg,
-                            room=room,
-                            parent=parent,
-                            identity_unverified=False,
-                            extra_media=media_items,
-                            related_msgids=[msgid],
-                            existing_record=target_rec,
-                            reference_date=reference_date,
-                        )
-                        counts["media_merged"] += 1
-                        continue
-
-                if text and not media_items:
+                elif text and not media_items:
                     waiting_media_rec = self.repo.find_unpaired_checkin_same_day(
-                        room_id=room_id,
+                        room_id=room.room_id,
                         parent_id=parent.parent_id,
-                        biz_date=biz_date,
+                        biz_date=raw_msg.biz_date,
                         need_media=False,
                     )
                     if waiting_media_rec is not None:
-                        # 仅当新文本本身是打卡候选话术时才与待核验媒体配对，防止日常闲聊（如“谢谢老师”）误占视频
                         probe = evaluate_message_against_templates(
                             text=text,
                             has_media=False,
                             has_video=False,
                             room_type=room.room_type,
-                            biz_date=biz_date,
+                            biz_date=raw_msg.biz_date,
                             templates=self.repo.list_active_templates(),
                         )
                         if probe.is_candidate:
-                            raw_msg.process_status = "matched"
-                            self.repo.save_raw_message(raw_msg)
-                            self.engine.evaluate_and_record_checkin(
-                                msg=raw_msg,
-                                room=room,
-                                parent=parent,
-                                identity_unverified=False,
-                                extra_media=[],
-                                related_msgids=[msgid],
-                                existing_record=waiting_media_rec,
-                                reference_date=reference_date,
-                            )
-                            counts["media_merged"] += 1
-                            continue
+                            required_type = ACTION_REQUIRED_MEDIA_TYPES.get(probe.action_type)
+                            if required_type and not any(
+                                item.media_type == required_type
+                                for item in waiting_media_rec.media_attachments
+                            ):
+                                waiting_media_rec = self.repo.find_unpaired_checkin_same_day(
+                                    room_id=room.room_id,
+                                    parent_id=parent.parent_id,
+                                    biz_date=raw_msg.biz_date,
+                                    need_media=False,
+                                    required_media_type=required_type,
+                                )
+                            target_rec = waiting_media_rec
 
-            # 4. 常规单条消息评估入库
-            self.repo.save_raw_message(raw_msg)
             checkin = self.engine.evaluate_and_record_checkin(
                 msg=raw_msg,
                 room=room,
                 parent=parent,
                 identity_unverified=identity_unverified,
+                related_msgids=[raw_msg.msgid] if target_rec is not None else None,
+                existing_record=target_rec,
                 reference_date=reference_date,
             )
-            if checkin is not None:
+            if target_rec is not None:
+                raw_msg.process_status = "merged_media" if media_items else "matched"
+                result = "media_merged"
+            elif checkin is not None:
                 raw_msg.process_status = "matched"
-                self.repo.save_raw_message(raw_msg)
-                counts["checkins_created_or_updated"] += 1
+                result = "checkins_created_or_updated"
             else:
                 raw_msg.process_status = "unmatched"
-                self.repo.save_raw_message(raw_msg)
-
-        return counts
+                result = None
+            self.repo.save_raw_message(raw_msg)
+            return result

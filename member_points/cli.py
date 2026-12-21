@@ -38,7 +38,6 @@ from wecom_msgaudit.feishu_bitable_client import FeishuBitableClient
 from wecom_msgaudit.feishu_token import FeishuTenantTokenProvider
 from wecom_msgaudit.finance_sdk import WeWorkFinanceSDK
 from wecom_msgaudit.http_client import MsgauditHttpClient
-from wecom_msgaudit.keyword_watch import GroupSenderResolver
 
 
 def _project_root() -> Path:
@@ -117,12 +116,20 @@ def cmd_setup_feishu(args: argparse.Namespace) -> int:
 
 
 def cmd_run_sync(args: argparse.Namespace) -> int:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     mp_cfg = MemberPointsConfig.from_env(require_db=True)
     repo = PostgresPointsRepository(mp_cfg.database_url)
     try:
         seed_default_templates_if_empty(repo)
         engine = PointsEngine(repo)
-        summary: dict[str, Any] = {"ok": True, "dry_run": bool(args.dry_run)}
+        summary: dict[str, Any] = {
+            "ok": True,
+            "dry_run": bool(args.dry_run),
+            "reference_date": today_sh.isoformat(),
+        }
 
         feishu_svc: FeishuPointsSyncService | None = None
         if not args.skip_feishu and mp_cfg.feishu_base_token:
@@ -191,14 +198,25 @@ def cmd_run_sync(args: argparse.Namespace) -> int:
                     start_seq=args.start_seq,
                     max_batches=args.max_batches,
                     dry_run=args.dry_run,
+                    reference_date=today_sh,
                 )
                 if not args.dry_run:
-                    summary["expired_media_cleaned"] = archiver.cleanup_expired_media()
+                    summary["expired_media_cleaned"] = archiver.cleanup_expired_media(
+                        today=today_sh
+                    )
+
+        if not args.dry_run:
+            summary["period_rollover_refreshed"] = (
+                engine.refresh_stale_period_summaries(reference_date=today_sh)
+            )
 
         if feishu_svc is not None and not args.dry_run:
-            summary["manual_reviews_applied"] = feishu_svc.poll_manual_reviews_from_feishu()
+            summary.update(
+                feishu_svc.poll_detail_records_from_feishu(reference_date=today_sh)
+            )
             summary["feishu_push"] = feishu_svc.push_dirty_records_to_feishu(
-                batch_limit=args.push_limit
+                batch_limit=args.push_limit,
+                reference_date=today_sh,
             )
 
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -210,120 +228,19 @@ def cmd_run_sync(args: argparse.Namespace) -> int:
 def cmd_reprocess_raw(args: argparse.Namespace) -> int:
     """
     当运营修改了打卡模板或计分规则后，无需重新从企微 C SDK 下载视频，
-    直接基于 PostgreSQL 已归档的 raw_messages 毫秒级重算积分（保留已存在的人工复核结论）。
+    直接基于 PostgreSQL 已归档的 raw_messages 重算机器初判和汇总积分，保留人工复核及历史明细。
     """
-    from datetime import timedelta
+    from member_points.reprocess import reprocess_raw
 
     mp_cfg = MemberPointsConfig.from_env(require_db=True)
     repo = PostgresPointsRepository(mp_cfg.database_url)
     try:
-        conn = repo._get_conn()
-        conn.execute(
-            "ALTER TABLE checkin_records ADD COLUMN IF NOT EXISTS activity_title TEXT NOT NULL DEFAULT '';"
+        result = reprocess_raw(
+            repo,
+            merge_window_seconds=mp_cfg.merge_window_seconds,
+            reset_templates=args.reset_templates,
         )
-        conn.execute(
-            "ALTER TABLE activity_templates DROP CONSTRAINT IF EXISTS activity_templates_dedup_scope_check;"
-        )
-        conn.execute(
-            "ALTER TABLE activity_templates ADD CONSTRAINT activity_templates_dedup_scope_check "
-            "CHECK (dedup_scope IN ('daily', 'live_session', 'per_video', 'per_message'));"
-        )
-        if args.reset_templates:
-            conn.execute("TRUNCATE activity_templates RESTART IDENTITY CASCADE;")
-        conn.execute("TRUNCATE point_audit_logs, checkin_records, parents RESTART IDENTITY CASCADE;")
-
-        from member_points.matcher import evaluate_message_against_templates
-
-        seed_default_templates_if_empty(repo)
-        engine = PointsEngine(repo)
-        rooms = repo.get_active_rooms()
-        templates = repo.list_active_templates()
-        rows = conn.execute("SELECT * FROM raw_messages ORDER BY seq ASC").fetchall()
-        raws = [repo._row_to_raw_message(r) for r in rows]
-        win = timedelta(seconds=mp_cfg.merge_window_seconds)
-
-        for msg in raws:
-            room = rooms.get(msg.room_id)
-            if not room or msg.msg_type == "revoke" or msg.is_revoked:
-                continue
-            parent, unv = engine.upsert_parent_from_message(msg, room)
-            if not unv and not msg.text_content and msg.media_items:
-                target = repo.find_unpaired_checkin_same_day(
-                    room_id=msg.room_id,
-                    parent_id=parent.parent_id,
-                    biz_date=msg.biz_date,
-                    need_media=True,
-                )
-                if target is None and win.total_seconds() > 0:
-                    target = repo.find_recent_checkin_in_window(
-                        room_id=msg.room_id,
-                        parent_id=parent.parent_id,
-                        window_start=msg.msg_time - win,
-                        window_end=msg.msg_time + win,
-                    )
-                if target is not None:
-                    engine.evaluate_and_record_checkin(
-                        msg=msg,
-                        room=room,
-                        parent=parent,
-                        identity_unverified=False,
-                        extra_media=msg.media_items,
-                        related_msgids=[msg.msgid],
-                        existing_record=target,
-                    )
-                    continue
-
-            if not unv and msg.text_content and not msg.media_items:
-                waiting_media = repo.find_unpaired_checkin_same_day(
-                    room_id=msg.room_id,
-                    parent_id=parent.parent_id,
-                    biz_date=msg.biz_date,
-                    need_media=False,
-                )
-                if waiting_media is not None:
-                    probe = evaluate_message_against_templates(
-                        text=msg.text_content,
-                        has_media=False,
-                        has_video=False,
-                        room_type=room.room_type,
-                        biz_date=msg.biz_date,
-                        templates=templates,
-                    )
-                    if probe.is_candidate:
-                        engine.evaluate_and_record_checkin(
-                            msg=msg,
-                            room=room,
-                            parent=parent,
-                            identity_unverified=False,
-                            extra_media=[],
-                            related_msgids=[msg.msgid],
-                            existing_record=waiting_media,
-                        )
-                        continue
-
-            engine.evaluate_and_record_checkin(
-                msg=msg,
-                room=room,
-                parent=parent,
-                identity_unverified=unv,
-            )
-
-        scored = conn.execute(
-            "SELECT count(*) AS parents_scored, COALESCE(sum(total_points), 0) AS sum_pts "
-            "FROM parents WHERE total_points > 0"
-        ).fetchone()
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "replayed_raw_messages": len(raws),
-                    "parents_scored": int(scored["parents_scored"]),
-                    "total_points_awarded": int(scored["sum_pts"]),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        print(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
         return 0
     finally:
         repo.close()

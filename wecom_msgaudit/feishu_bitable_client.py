@@ -308,6 +308,19 @@ class FeishuBitableClient:
             {"records": records},
         )
 
+    def batch_update_records(
+        self, app_token: str, table_id: str, records: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """批量更新记录，单次最多 500 条。每项为 ``{"record_id": "rec...", "fields": {...}}``。"""
+        if not records:
+            return {"code": 0, "msg": "success", "data": {"records": []}}
+        if len(records) > 500:
+            raise ValueError("batch_update_records 单次最多 500 条")
+        return self._post(
+            f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_update",
+            {"records": records},
+        )
+
     def create_attachment_field(self, app_token: str, table_id: str, field_name: str) -> dict[str, Any]:
         """新增附件字段（type=17），用于视频等文件。"""
         return self._post(

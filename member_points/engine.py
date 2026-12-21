@@ -13,7 +13,6 @@ from member_points.matcher import (
 )
 from member_points.models import (
     ActionType,
-    ActivityTemplate,
     AuditLogEntry,
     CheckinRecord,
     CheckinStatus,
@@ -209,6 +208,7 @@ class PointsEngine:
             text=combined_text,
             has_media=len(all_media) > 0,
             has_video=len(videos_attached) > 0,
+            has_image=any(item.media_type == "image" for item in all_media),
             room_type=room.room_type,
             biz_date=msg.biz_date,
             templates=templates,
@@ -247,7 +247,7 @@ class PointsEngine:
             auto_status = CheckinStatus.PENDING_REVIEW
             auto_points = 0
             auto_reason = "跨群家长唯一账号ID无法确认，待人工核验"
-        elif dedup_scope == DedupScope.PER_VIDEO and tpl is not None:
+        elif action_type == ActionType.SHUOTI and dedup_scope == DedupScope.PER_VIDEO and tpl is not None:
             # 按视频个数统计（说题打卡 v102 规则）：发几个新视频算几次；重复发同一视频或重复发无视频话术记为重复
             exclude_id = existing_record.id if existing_record else None
             prior_same_day = [
@@ -587,8 +587,8 @@ class PointsEngine:
         reference_date: date | None = None,
     ) -> CheckinRecord | None:
         """家长撤回群消息后自动联动回滚积分（若该记录已被运营人工锁死则保留人工结论并留痕）。"""
-        self.repo.mark_raw_message_revoked(target_msgid, revoke_msgid, revoked_at)
-        rec = self.repo.get_checkin_by_primary_msgid(target_msgid)
+        revoked = self.repo.mark_raw_message_revoked(target_msgid, revoke_msgid, revoked_at)
+        rec = self.repo.get_checkin_by_message(target_msgid)
         if rec is None:
             return None
 
@@ -596,13 +596,40 @@ class PointsEngine:
         old_eff_points = rec.effective_points
         base_dedup = rec.dedup_key
 
-        rec.auto_status = CheckinStatus.REJECTED
-        rec.auto_points = 0
-        rec.auto_reason = "家长已撤回原群消息"
+        if rec.primary_msgid == target_msgid:
+            rec.auto_status = CheckinStatus.REJECTED
+            rec.auto_points = 0
+            rec.auto_reason = "家长已撤回原群消息"
+        else:
+            # 分条发送的直播截图撤回后，只有仍有其他未撤回图片时才保留机器计分。
+            if rec.action_type not in (ActionType.LIVE_SHARE, ActionType.LIVE_REVIEW) or revoked is None:
+                return None
+            revoked_images = {
+                item.sdkfileid for item in revoked.media_items if item.media_type == "image"
+            }
+            if not revoked_images:
+                return None
+            remaining_images: set[str] = set()
+            for msgid in (rec.primary_msgid, *rec.related_msgids):
+                raw = self.repo.get_raw_message(msgid)
+                if raw is not None and not raw.is_revoked:
+                    remaining_images.update(
+                        item.sdkfileid for item in raw.media_items if item.media_type == "image"
+                    )
+            rec.media_attachments = [
+                item for item in rec.media_attachments
+                if item.media_type != "image"
+                or item.sdkfileid not in revoked_images
+                or item.sdkfileid in remaining_images
+            ]
+            if not any(item.media_type == "image" for item in rec.media_attachments):
+                rec.auto_status = CheckinStatus.PENDING_REVIEW
+                rec.auto_points = 0
+                rec.auto_reason = "直播截图已撤回，待补充或人工核验"
 
         if rec.manual_status == ManualStatus.NONE:
-            rec.effective_status = CheckinStatus.REJECTED
-            rec.effective_points = 0
+            rec.effective_status = rec.auto_status
+            rec.effective_points = rec.auto_points if rec.auto_status == CheckinStatus.VALID else 0
             rec.summary_title = build_summary_title(
                 msg_time=rec.msg_time,
                 room_name=rec.room_name,
@@ -693,6 +720,10 @@ class PointsEngine:
             ):
                 raw = self.repo.get_raw_message(cand.primary_msgid)
                 if raw is not None and raw.is_revoked:
+                    continue
+                if cand.action_type in (ActionType.LIVE_SHARE, ActionType.LIVE_REVIEW) and not any(
+                    item.media_type == "image" for item in cand.media_attachments
+                ):
                     continue
                 pts = DEFAULT_ACTION_POINTS.get(cand.action_type, 10)
                 if cand.matched_template_id is not None:
@@ -831,3 +862,51 @@ class PointsEngine:
 
         self.repo.save_parent(parent)
         return parent
+
+    def refresh_stale_period_summaries(
+        self, *, reference_date: date | None = None
+    ) -> int:
+        """
+        跨天/跨周自动滚动检查：
+        对当前 today_points > 0 或 week_points > 0 的家长按最新自然日 (reference_date) 校验周期积分；
+        仅当周期积分确实发生变化（如过零点后昨日的“当日积分”应归零、周一过零点后上周的“本周积分”应归零）时，
+        才落库并置 feishu_need_sync=True，平时无变化不产生任何多余飞书 API 调用。
+        """
+        ref_date = reference_date or datetime.now(TZ_SH).date()
+        ref_iso_year, ref_iso_week, _ = ref_date.isocalendar()
+        candidates = self.repo.list_parents_with_period_points()
+        refreshed = 0
+
+        for parent in candidates:
+            records = self.repo.list_checkins_for_parent(parent.parent_id)
+            valid_records = [
+                r
+                for r in records
+                if r.effective_status == CheckinStatus.VALID and r.effective_points > 0
+            ]
+            today_p = 0
+            week_p = 0
+            month_p = 0
+            for r in valid_records:
+                pts = r.effective_points
+                if r.biz_date == ref_date:
+                    today_p += pts
+                ry, rw, _ = r.biz_date.isocalendar()
+                if (ry, rw) == (ref_iso_year, ref_iso_week):
+                    week_p += pts
+                if (r.biz_date.year, r.biz_date.month) == (ref_date.year, ref_date.month):
+                    month_p += pts
+
+            if (
+                today_p != parent.today_points
+                or week_p != parent.week_points
+                or month_p != parent.month_points
+            ):
+                parent.today_points = today_p
+                parent.week_points = week_p
+                parent.month_points = month_p
+                parent.feishu_need_sync = True
+                self.repo.save_parent(parent)
+                refreshed += 1
+
+        return refreshed

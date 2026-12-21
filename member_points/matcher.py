@@ -182,6 +182,7 @@ def evaluate_message_against_templates(
     text: str,
     has_media: bool,
     has_video: bool = False,
+    has_image: bool = False,
     room_type: str,
     biz_date: date,
     templates: list[ActivityTemplate],
@@ -192,8 +193,8 @@ def evaluate_message_against_templates(
     规则对齐最新需求文档 (v102)：
     - 说题打卡：10分/次，按照视频个数进行统计（需匹配话术 + 含视频附件；无视频进待核验或重复）；
     - 每日一识：5分/次，每位家长每天最多计1次；
-    - 直播分享：10分/次，家长在群内发送截图及话术，同一场次最多计1次（需匹配话术 + 含图片/媒体附件）；
-    - 直播心得：15分/次，按有效直播场次计分，同一场次最多计1次；
+    - 直播分享：10分/次，家长在群内发送截图及话术，同一场次最多计1次（需匹配话术 + 图片附件）；
+    - 直播心得：15分/次，按有效直播场次计分，同一场次最多计1次，同样需要图片证明；
     - 纯发图片/视频无匹配文字 -> 进入 pending_review（不自动计分）；
     - 有打卡意图或部分重合但不足阈值（不足5字） -> 进入 rejected/pending_review（不自动计分）；
     - 普通日常闲聊 -> is_candidate=False（仅存 raw_messages，不污染积分明细表）。
@@ -258,6 +259,18 @@ def evaluate_message_against_templates(
                 candidate_status=CheckinStatus.PENDING_REVIEW,
                 candidate_points=0,
                 reason="已命中说题打卡话术，但未附带说题视频，待合并或人工核验",
+            )
+
+        if best_tpl.action_type in (ActionType.LIVE_SHARE, ActionType.LIVE_REVIEW) and not has_image:
+            return MatchEvaluation(
+                is_candidate=True,
+                action_type=best_tpl.action_type,
+                matched_template=best_tpl,
+                matched_substring=best_sub,
+                matched_char_count=best_count,
+                candidate_status=CheckinStatus.PENDING_REVIEW,
+                candidate_points=0,
+                reason="文字已命中直播模板，但缺少图片截图证明，待补充或人工核验",
             )
 
         if best_tpl.require_media and not has_media:

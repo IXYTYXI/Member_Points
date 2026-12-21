@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .DS_Store
 .wecom_video_sync_state.json
 .wecom_room_message_sync_state.json

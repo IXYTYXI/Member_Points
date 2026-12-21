@@ -1,0 +1,14 @@
+[Unit]
+Description=Zhou Teacher Member Points Sync (WeCom Msgaudit <-> PostgreSQL <-> Feishu Base)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@INSTALL_ROOT@
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@INSTALL_ROOT@/.venv/bin/python -m member_points run-sync --push-limit 1000
+StandardOutput=append:@INSTALL_ROOT@/logs/member_points_sync.log
+StandardError=append:@INSTALL_ROOT@/logs/member_points_sync.log
+TimeoutStartSec=600

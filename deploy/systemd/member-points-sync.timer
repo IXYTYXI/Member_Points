@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Zhou Teacher Member Points Sync every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/10
+AccuracySec=15s
+Persistent=true
+Unit=member-points-sync.service
+
+[Install]
+WantedBy=timers.target

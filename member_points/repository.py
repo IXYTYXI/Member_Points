@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from member_points.models import (
+    ACTION_REQUIRED_MEDIA_TYPES,
     ActivityTemplate,
     AuditLogEntry,
     CheckinRecord,
@@ -24,8 +26,33 @@ from member_points.models import (
 )
 
 
+def _is_unpaired_checkin(
+    record: CheckinRecord,
+    *,
+    need_media: bool,
+    media_types: set[str] | None,
+    required_media_type: str | None,
+) -> bool:
+    attached_types = {item.media_type for item in record.media_attachments}
+    if need_media:
+        required = ACTION_REQUIRED_MEDIA_TYPES.get(record.action_type)
+        if not record.raw_text.strip():
+            return False
+        if required:
+            return required not in attached_types and (media_types is None or required in media_types)
+        return not attached_types
+    return (
+        not record.raw_text.strip()
+        and bool(attached_types)
+        and (required_media_type is None or required_media_type in attached_types)
+    )
+
+
 class PointsRepository(ABC):
     """积分系统持久化抽象接口。"""
+
+    def transaction(self) -> Any:
+        return nullcontext()
 
     @abstractmethod
     def get_cursor(self, cursor_name: str) -> tuple[int, datetime | None]:
@@ -81,6 +108,14 @@ class PointsRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def list_unfinished_raw_messages(self) -> list[RawMessage]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_checkin_by_message(self, msgid: str) -> CheckinRecord | None:
+        raise NotImplementedError
+
+    @abstractmethod
     def mark_raw_message_revoked(
         self, target_msgid: str, revoke_msgid: str, revoked_at: datetime
     ) -> RawMessage | None:
@@ -96,6 +131,11 @@ class PointsRepository(ABC):
 
     @abstractmethod
     def list_parents_needing_feishu_sync(self, limit: int = 200) -> list[ParentProfile]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_parents_with_period_points(self) -> list[ParentProfile]:
+        """返回当前 today_points > 0 或 week_points > 0 的家长，用于跨天/跨周零点自动滚动归零检查。"""
         raise NotImplementedError
 
     @abstractmethod
@@ -124,6 +164,7 @@ class PointsRepository(ABC):
         parent_id: str,
         window_start: datetime,
         window_end: datetime,
+        allowed_action_types: set[str] | None = None,
     ) -> CheckinRecord | None:
         raise NotImplementedError
 
@@ -135,11 +176,13 @@ class PointsRepository(ABC):
         parent_id: str,
         biz_date: date,
         need_media: bool,
+        media_types: set[str] | None = None,
+        required_media_type: str | None = None,
     ) -> CheckinRecord | None:
         """
         在同一自然日 + 同群 + 同家长范围内，按时间先后 (FIFO) 查找尚未配对完整的一条待核验记录：
-        - need_media=True : 查找已有打卡文字、但尚无媒体附件的 pending_review 记录（供晚到的视频/截图配对）；
-        - need_media=False: 查找已有媒体附件、但尚无打卡文字的 pending_review 记录（供晚到的打卡文字配对）。
+        - need_media=True : 查找已有文字但缺少所需媒体类型的记录，且能与本次媒体配对；
+        - need_media=False: 查找尚无文字且包含当前动作所需媒体类型的记录。
         """
         raise NotImplementedError
 
@@ -266,6 +309,22 @@ class InMemoryPointsRepository(PointsRepository):
     def save_raw_message(self, msg: RawMessage) -> None:
         self.raw_messages[msg.msgid] = msg
 
+    def list_unfinished_raw_messages(self) -> list[RawMessage]:
+        return sorted(
+            [
+                msg for msg in self.raw_messages.values()
+                if msg.process_status == "pending"
+                or (msg.process_status in ("matched", "merged_media")
+                    and self.get_checkin_by_message(msg.msgid) is None)
+            ],
+            key=lambda msg: msg.seq,
+        )
+
+    def get_checkin_by_message(self, msgid: str) -> CheckinRecord | None:
+        return self.get_checkin_by_primary_msgid(msgid) or next(
+            (record for record in self.checkins.values() if msgid in record.related_msgids), None
+        )
+
     def mark_raw_message_revoked(
         self, target_msgid: str, revoke_msgid: str, revoked_at: datetime
     ) -> RawMessage | None:
@@ -295,6 +354,13 @@ class InMemoryPointsRepository(PointsRepository):
             )
         ]
         return items[:limit]
+
+    def list_parents_with_period_points(self) -> list[ParentProfile]:
+        return [
+            p
+            for p in self.parents.values()
+            if p.today_points > 0 or p.week_points > 0
+        ]
 
     def mark_parent_feishu_synced(
         self, parent_id: str, feishu_record_id: str, synced_at: datetime
@@ -327,6 +393,7 @@ class InMemoryPointsRepository(PointsRepository):
         parent_id: str,
         window_start: datetime,
         window_end: datetime,
+        allowed_action_types: set[str] | None = None,
     ) -> CheckinRecord | None:
         candidates = [
             r
@@ -334,6 +401,7 @@ class InMemoryPointsRepository(PointsRepository):
             if r.room_id == room_id
             and r.parent_id == parent_id
             and window_start <= r.msg_time <= window_end
+            and (allowed_action_types is None or r.action_type in allowed_action_types)
         ]
         if not candidates:
             return None
@@ -347,6 +415,8 @@ class InMemoryPointsRepository(PointsRepository):
         parent_id: str,
         biz_date: date,
         need_media: bool,
+        media_types: set[str] | None = None,
+        required_media_type: str | None = None,
     ) -> CheckinRecord | None:
         candidates: list[CheckinRecord] = []
         for r in self.checkins.values():
@@ -358,9 +428,9 @@ class InMemoryPointsRepository(PointsRepository):
                 or r.effective_status != CheckinStatus.PENDING_REVIEW
             ):
                 continue
-            if need_media and r.raw_text.strip() and not r.media_attachments:
-                candidates.append(r)
-            elif not need_media and not r.raw_text.strip() and r.media_attachments:
+            if _is_unpaired_checkin(
+                r, need_media=need_media, media_types=media_types, required_media_type=required_media_type
+            ):
                 candidates.append(r)
         if not candidates:
             return None
@@ -442,8 +512,22 @@ class PostgresPointsRepository(PointsRepository):
             raise ValueError("database_url 不能为空")
         self._dsn = database_url
         self._conn: Any = None
+        self._transaction_conn: Any = None
+
+    @contextmanager
+    def transaction(self):
+        previous = self._transaction_conn
+        conn = self._get_conn()
+        self._transaction_conn = conn
+        try:
+            with conn.transaction():
+                yield
+        finally:
+            self._transaction_conn = previous
 
     def _get_conn(self) -> Any:
+        if self._transaction_conn is not None:
+            return self._transaction_conn
         import psycopg
         from psycopg.rows import dict_row
 
@@ -775,6 +859,34 @@ class PostgresPointsRepository(PointsRepository):
         ).fetchone()
         return self._row_to_raw_message(row) if row else None
 
+    def list_unfinished_raw_messages(self) -> list[RawMessage]:
+        rows = self._get_conn().execute(
+            """
+            WITH linked_messages AS (
+                SELECT primary_msgid AS msgid FROM checkin_records
+                UNION
+                SELECT unnest(related_msgids) FROM checkin_records
+            )
+            SELECT r.* FROM raw_messages r
+            LEFT JOIN linked_messages linked ON linked.msgid = r.msgid
+            WHERE r.process_status = 'pending'
+               OR (r.process_status IN ('matched', 'merged_media') AND linked.msgid IS NULL)
+            ORDER BY r.seq
+            """
+        ).fetchall()
+        return [self._row_to_raw_message(row) for row in rows]
+
+    def get_checkin_by_message(self, msgid: str) -> CheckinRecord | None:
+        row = self._get_conn().execute(
+            """
+            SELECT * FROM checkin_records
+            WHERE primary_msgid = %s OR %s = ANY(related_msgids)
+            ORDER BY (primary_msgid = %s) DESC, id LIMIT 1
+            """,
+            (msgid, msgid, msgid),
+        ).fetchone()
+        return self._row_to_checkin(row) if row else None
+
     def save_raw_message(self, msg: RawMessage) -> None:
         self._get_conn().execute(
             """
@@ -957,6 +1069,12 @@ class PostgresPointsRepository(PointsRepository):
         ).fetchall()
         return [self._row_to_parent(r) for r in rows]
 
+    def list_parents_with_period_points(self) -> list[ParentProfile]:
+        rows = self._get_conn().execute(
+            "SELECT * FROM parents WHERE today_points > 0 OR week_points > 0"
+        ).fetchall()
+        return [self._row_to_parent(r) for r in rows]
+
     def mark_parent_feishu_synced(
         self, parent_id: str, feishu_record_id: str, synced_at: datetime
     ) -> None:
@@ -1040,16 +1158,19 @@ class PostgresPointsRepository(PointsRepository):
         parent_id: str,
         window_start: datetime,
         window_end: datetime,
+        allowed_action_types: set[str] | None = None,
     ) -> CheckinRecord | None:
+        actions = sorted(allowed_action_types) if allowed_action_types is not None else None
         row = self._get_conn().execute(
             """
             SELECT * FROM checkin_records
             WHERE room_id = %s AND parent_id = %s
               AND msg_time BETWEEN %s AND %s
+              AND (%s::text[] IS NULL OR action_type = ANY(%s::text[]))
             ORDER BY msg_time DESC, id DESC
             LIMIT 1
             """,
-            (room_id, parent_id, window_start, window_end),
+            (room_id, parent_id, window_start, window_end, actions, actions),
         ).fetchone()
         return self._row_to_checkin(row) if row else None
 
@@ -1060,31 +1181,25 @@ class PostgresPointsRepository(PointsRepository):
         parent_id: str,
         biz_date: date,
         need_media: bool,
+        media_types: set[str] | None = None,
+        required_media_type: str | None = None,
     ) -> CheckinRecord | None:
-        if need_media:
-            sql = """
-                SELECT * FROM checkin_records
-                WHERE room_id = %s AND parent_id = %s AND biz_date = %s
-                  AND manual_status = 'none'
-                  AND effective_status = 'pending_review'
-                  AND raw_text <> ''
-                  AND jsonb_array_length(media_attachments) = 0
-                ORDER BY msg_time ASC, id ASC
-                LIMIT 1
+        rows = self._get_conn().execute(
             """
-        else:
-            sql = """
-                SELECT * FROM checkin_records
-                WHERE room_id = %s AND parent_id = %s AND biz_date = %s
-                  AND manual_status = 'none'
-                  AND effective_status = 'pending_review'
-                  AND raw_text = ''
-                  AND jsonb_array_length(media_attachments) > 0
-                ORDER BY msg_time ASC, id ASC
-                LIMIT 1
-            """
-        row = self._get_conn().execute(sql, (room_id, parent_id, biz_date)).fetchone()
-        return self._row_to_checkin(row) if row else None
+            SELECT * FROM checkin_records
+            WHERE room_id = %s AND parent_id = %s AND biz_date = %s
+              AND manual_status = 'none' AND effective_status = 'pending_review'
+            ORDER BY msg_time ASC, id ASC
+            """,
+            (room_id, parent_id, biz_date),
+        ).fetchall()
+        for row in rows:
+            record = self._row_to_checkin(row)
+            if _is_unpaired_checkin(
+                record, need_media=need_media, media_types=media_types, required_media_type=required_media_type
+            ):
+                return record
+        return None
 
     def find_valid_checkin_by_dedup_key(
         self, dedup_key: str, *, exclude_checkin_id: int | None = None

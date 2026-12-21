@@ -21,12 +21,19 @@ python3 -m member_points setup-feishu --base-token <FEISHU_BASE_TOKEN>
 # 3. 执行增量同步闭环（拉取飞书模板 -> 拉取企微存档入库计分 -> 捕获飞书人工改判 -> 批量推送汇总与明细）
 python3 -m member_points run-sync
 
-# 4. 修改模板或计分规则后，基于 PostgreSQL 已归档消息毫秒级重算积分
+# 4. 修改模板或计分规则后，基于 PostgreSQL 已归档消息重算积分，保留人工复核及审计历史
 python3 -m member_points reprocess-raw
 
 # 5. 运行全套单元测试
 python3 -m unittest discover -s tests -v
+
+# 6. 在 Linux 服务器安装并启用每 10 分钟自动同步 systemd 定时器
+sudo bash scripts/install_member_points_systemd.sh
 ```
+
+`run-sync` 会优先补算数据库中尚未完成的原始消息。`reprocess-raw` 保留既有积分明细、家长档案及飞书记录映射，更新机器识别和积分汇总；人工结论和历史审计记录仍可追溯。
+
+直播分享与直播心得自动计分须同时有符合模板的文字和图片截图。`run-sync` 清空归属日期距今超过 14 天的飞书截图附件字段，保留原始消息、积分明细与复核记录；历史补录和重算也不会重新上传已过期的截图。
 
 > 临时 PostgreSQL 实例迁移至云端 RDS PostgreSQL 时，可使用 `scripts/migrate_temp_pg_to_cloud.sh` 一键完成一致性导出、恢复与逐表行数校验。
 

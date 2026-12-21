@@ -38,6 +38,13 @@ class RoomType:
     GENERAL = "general"            # 综合群
 
 
+ACTION_REQUIRED_MEDIA_TYPES: dict[str, str] = {
+    ActionType.SHUOTI: "video",
+    ActionType.LIVE_SHARE: "image",
+    ActionType.LIVE_REVIEW: "image",
+}
+
+
 class CheckinStatus:
     VALID = "valid"                # 有效
     DUPLICATE = "duplicate"        # 重复

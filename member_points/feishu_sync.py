@@ -9,12 +9,12 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from member_points.engine import PointsEngine
-from member_points.ingestor import LocalMediaArchiver
+from member_points.ingestor import LocalMediaArchiver, MEDIA_RETENTION_DAYS
 from member_points.models import (
     ActionType,
     ActivityTemplate,
@@ -579,12 +579,31 @@ class FeishuPointsSyncService:
     # ------------------------------------------------------------------
     # 3. 轮询飞书《积分明细表》捕获运营人工复核变更 -> 写 PG 审计表 -> 重算积分
     # ------------------------------------------------------------------
+    def _attachment_cutoff(self, reference_date: date | None = None) -> date | None:
+        retention_days = self.archiver.retention_days if self.archiver else MEDIA_RETENTION_DAYS
+        if retention_days <= 0:
+            return None
+        return (reference_date or datetime.now(TZ_SH).date()) - timedelta(days=retention_days)
+
     def poll_manual_reviews_from_feishu(
         self, *, reference_date: date | None = None
     ) -> int:
+        return self.poll_detail_records_from_feishu(
+            reference_date=reference_date, cleanup_expired_attachments=False
+        )["manual_reviews_applied"]
+
+    def poll_detail_records_from_feishu(
+        self,
+        *,
+        reference_date: date | None = None,
+        cleanup_expired_attachments: bool = True,
+    ) -> dict[str, int]:
+        """先读取人工改判，再清空过期的截图字段，避免清理覆盖最后修改人。"""
         if not self.detail_table_id:
-            return 0
+            return {"manual_reviews_applied": 0, "expired_attachments_cleared": 0}
         applied = 0
+        cutoff = self._attachment_cutoff(reference_date) if cleanup_expired_attachments else None
+        expired_record_ids: list[str] = []
         page_token: str | None = None
         while True:
             raw = self.bitable.list_records(
@@ -598,6 +617,12 @@ class FeishuPointsSyncService:
                     continue
 
                 rec = self.repo.get_checkin_by_feishu_record_id(feishu_rid)
+                if cutoff is not None and fields.get("截图／附件"):
+                    biz_date = rec.biz_date if rec else _extract_feishu_date(fields.get("归属日期"))
+                    if biz_date is None:
+                        biz_date = _extract_feishu_date(fields.get("发送时间"))
+                    if biz_date is not None and biz_date < cutoff:
+                        expired_record_ids.append(feishu_rid)
                 if rec is None or rec.id is None:
                     continue
 
@@ -639,18 +664,30 @@ class FeishuPointsSyncService:
             if not data.get("has_more") or not data.get("page_token"):
                 break
             page_token = str(data["page_token"])
-        return applied
+        # 完成分页读取后再清理，避免修改记录影响分页及本轮人工审核识别。
+        for rid in expired_record_ids:
+            self.bitable.update_record(
+                self.base_token, self.detail_table_id, rid, {"截图／附件": None}
+            )
+        return {
+            "manual_reviews_applied": applied,
+            "expired_attachments_cleared": len(expired_record_ids),
+        }
 
     # ------------------------------------------------------------------
     # 4. 将 PG 待同步的家长汇总与打卡明细增量推送至飞书多维表格
     # ------------------------------------------------------------------
-    def push_dirty_records_to_feishu(self, *, batch_limit: int = 200) -> dict[str, int]:
+    def push_dirty_records_to_feishu(
+        self, *, batch_limit: int = 200, reference_date: date | None = None
+    ) -> dict[str, int]:
         """
         先同步《家长积分汇总表》确保拿到每位家长的 feishu_summary_record_id，
         再同步《积分明细表》并自动建立双向关联与上传附件。
         """
         parents_synced = self._push_dirty_parents(limit=batch_limit)
-        checkins_synced = self._push_dirty_checkins(limit=batch_limit)
+        checkins_synced = self._push_dirty_checkins(
+            limit=batch_limit, attachment_cutoff=self._attachment_cutoff(reference_date)
+        )
         return {
             "parents_synced": parents_synced,
             "checkins_synced": checkins_synced,
@@ -664,21 +701,45 @@ class FeishuPointsSyncService:
         now_dt = datetime.now(timezone.utc)
 
         to_create: list[tuple[ParentProfile, dict[str, Any]]] = []
+        to_update: list[tuple[ParentProfile, dict[str, Any]]] = []
         for p in dirty:
             fields = self._build_parent_feishu_fields(p)
             if p.feishu_summary_record_id:
-                self.bitable.update_record(
-                    self.base_token,
-                    self.summary_table_id,
-                    p.feishu_summary_record_id,
-                    fields,
-                )
-                self.repo.mark_parent_feishu_synced(
-                    p.parent_id, p.feishu_summary_record_id, now_dt
-                )
-                count += 1
+                to_update.append((p, fields))
             else:
                 to_create.append((p, fields))
+
+        if to_update:
+            if hasattr(self.bitable, "batch_update_records"):
+                for i in range(0, len(to_update), 100):
+                    chunk = to_update[i : i + 100]
+                    self.bitable.batch_update_records(
+                        self.base_token,
+                        self.summary_table_id,
+                        [
+                            {"record_id": p.feishu_summary_record_id, "fields": f}
+                            for p, f in chunk
+                        ],
+                    )
+                    for p, _ in chunk:
+                        if p.feishu_summary_record_id:
+                            self.repo.mark_parent_feishu_synced(
+                                p.parent_id, p.feishu_summary_record_id, now_dt
+                            )
+                            count += 1
+            else:
+                for p, fields in to_update:
+                    assert p.feishu_summary_record_id is not None
+                    self.bitable.update_record(
+                        self.base_token,
+                        self.summary_table_id,
+                        p.feishu_summary_record_id,
+                        fields,
+                    )
+                    self.repo.mark_parent_feishu_synced(
+                        p.parent_id, p.feishu_summary_record_id, now_dt
+                    )
+                    count += 1
 
         if to_create and hasattr(self.bitable, "batch_create_records"):
             for i in range(0, len(to_create), 100):
@@ -705,7 +766,7 @@ class FeishuPointsSyncService:
                     count += 1
         return count
 
-    def _push_dirty_checkins(self, *, limit: int) -> int:
+    def _push_dirty_checkins(self, *, limit: int, attachment_cutoff: date | None) -> int:
         if not self.detail_table_id:
             return 0
         dirty = self.repo.list_checkins_needing_feishu_sync(limit=limit)
@@ -735,7 +796,8 @@ class FeishuPointsSyncService:
                     parent.feishu_summary_record_id = prid
 
             # 按评论约定：仅对直播分享、直播心得（及待核验图片）上传图片附件，说题视频和每日一识不传附件以保证多维表格流畅
-            need_feishu_attachment = rec.action_type in (
+            attachments_expired = attachment_cutoff is not None and rec.biz_date < attachment_cutoff
+            need_feishu_attachment = not attachments_expired and rec.action_type in (
                 ActionType.LIVE_SHARE,
                 ActionType.LIVE_REVIEW,
                 ActionType.UNKNOWN,
@@ -763,6 +825,7 @@ class FeishuPointsSyncService:
                     parent.feishu_summary_record_id if parent else None
                 ),
                 include_human_init_defaults=is_new,
+                attachments_expired=attachments_expired,
             )
 
             if not is_new and rec.feishu_detail_record_id:
@@ -845,6 +908,7 @@ class FeishuPointsSyncService:
         *,
         parent_feishu_record_id: str | None,
         include_human_init_defaults: bool,
+        attachments_expired: bool = False,
     ) -> dict[str, Any]:
         """
         构造写入飞书《积分明细表》的字段字典。
@@ -856,7 +920,7 @@ class FeishuPointsSyncService:
         attachments = [
             {"file_token": m.feishu_file_token}
             for m in rec.media_attachments
-            if m.feishu_file_token
+            if m.media_type == "image" and m.feishu_file_token
         ]
 
         fields: dict[str, Any] = {
@@ -886,8 +950,14 @@ class FeishuPointsSyncService:
         }
         if parent_feishu_record_id:
             fields["所属家长"] = [parent_feishu_record_id]
-        if attachments:
-            fields["截图／附件"] = attachments
+        if attachments_expired:
+            if not include_human_init_defaults:
+                fields["截图／附件"] = None
+        elif rec.action_type in (ActionType.LIVE_SHARE, ActionType.LIVE_REVIEW, ActionType.UNKNOWN):
+            if attachments:
+                fields["截图／附件"] = attachments
+            elif not include_human_init_defaults:
+                fields["截图／附件"] = None
         if include_human_init_defaults:
             fields["人工复核结论"] = ManualStatus.label(rec.manual_status)
 

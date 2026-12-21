@@ -13,11 +13,9 @@ from member_points.feishu_sync import FeishuPointsSyncService
 from member_points.ingestor import ArchiveIngestor, LocalMediaArchiver
 from member_points.models import (
     ActionType,
-    ActivityTemplate,
     CheckinStatus,
     DedupScope,
     LiveSession,
-    ManualStatus,
     RoomConfig,
     RoomType,
 )
@@ -29,6 +27,33 @@ TZ_SH = ZoneInfo("Asia/Shanghai")
 def _ts_ms(iso_shanghai: str) -> int:
     dt = datetime.fromisoformat(iso_shanghai).replace(tzinfo=TZ_SH)
     return int(dt.timestamp() * 1000)
+
+
+def _live_row(
+    seq: int, msgid: str, sender: str, timestamp: str, text: str, media_type: str
+) -> dict[str, Any]:
+    return {
+        "seq": seq,
+        "decrypted_chat_msg": {
+            "msgid": msgid,
+            "roomid": "room_shuoti",
+            "from": sender,
+            "msgtype": "mixed",
+            "msgtime": _ts_ms(timestamp),
+            "mixed": {
+                "item": [
+                    {"type": "text", "content": {"content": text}},
+                    {
+                        "type": media_type,
+                        "content": {
+                            "sdkfileid": f"sdk_{msgid}",
+                            "md5sum": f"md5_{msgid}",
+                        },
+                    },
+                ]
+            },
+        },
+    }
 
 
 class FakeBitableClient:
@@ -67,13 +92,21 @@ class FakeBitableClient:
         raise KeyError(record_id)
 
     def list_records(
-        self, app_token: str, table_id: str, page_size: int = 200, page_token: str | None = None
+        self,
+        app_token: str,
+        table_id: str,
+        page_size: int = 200,
+        page_token: str | None = None,
     ) -> dict[str, Any]:
+        rows = self.tables.get(table_id, [])
+        start = int(page_token or 0)
+        end = start + min(page_size, 2)
         return {
             "code": 0,
             "data": {
-                "items": list(self.tables.get(table_id, [])),
-                "has_more": False,
+                "items": list(rows[start:end]),
+                "has_more": end < len(rows),
+                "page_token": str(end) if end < len(rows) else None,
             },
         }
 
@@ -420,6 +453,250 @@ class TestMemberPointsAcceptance(unittest.TestCase):
         self.assertEqual(parent.live_share_points, 10)
         self.assertEqual(parent.live_review_points, 15)
         self.assertEqual(parent.total_points, 25)
+
+    def test_live_actions_require_image_even_when_template_media_flag_is_disabled(
+        self,
+    ) -> None:
+        for tpl in self.repo.list_active_templates():
+            if tpl.action_type in (ActionType.LIVE_SHARE, ActionType.LIVE_REVIEW):
+                tpl.require_media = False
+                self.repo.upsert_template(tpl)
+
+        self.ingestor.process_decrypted_rows(
+            [
+                _live_row(
+                    1,
+                    "share_video",
+                    "p_share",
+                    "2026-12-16T19:00:00",
+                    "张小宝同学已分享，并按要求保留分享记录、在群内发送截图",
+                    "video",
+                ),
+                _live_row(
+                    2,
+                    "review_video",
+                    "p_review",
+                    "2026-12-16T19:01:00",
+                    "直播心得体会：今天老师讲得很清楚",
+                    "video",
+                ),
+            ],
+            reference_date=self.ref_date,
+        )
+        for msgid in ("share_video", "review_video"):
+            record = self.repo.get_checkin_by_primary_msgid(msgid)
+            self.assertEqual(record.effective_status, CheckinStatus.PENDING_REVIEW)
+            self.assertEqual(record.effective_points, 0)
+            self.assertIn("截图", record.auto_reason)
+
+        # 超过短时间窗的截图仍应和原文字配对，即使此前已附带视频。
+        for seq, sender in ((3, "p_share"), (4, "p_review")):
+            self.ingestor.process_decrypted_rows(
+                [
+                    {
+                        "seq": seq,
+                        "decrypted_chat_msg": {
+                            "msgid": f"shot_{sender}",
+                            "roomid": "room_shuoti",
+                            "from": sender,
+                            "msgtype": "image",
+                            "msgtime": _ts_ms("2026-12-16T19:20:00"),
+                            "image": {"sdkfileid": f"sdk_{sender}"},
+                        },
+                    }
+                ],
+                reference_date=self.ref_date,
+            )
+        self.assertEqual(self.repo.get_parent("p_share").total_points, 10)
+        self.assertEqual(self.repo.get_parent("p_review").total_points, 15)
+        self.assertEqual(
+            self.repo.get_checkin_by_primary_msgid("share_video").related_msgids,
+            ["shot_p_share"],
+        )
+
+        self.ingestor.process_decrypted_rows(
+            [
+                {
+                    "seq": 5,
+                    "decrypted_chat_msg": {
+                        "msgid": "revoke_shot",
+                        "roomid": "room_shuoti",
+                        "from": "p_share",
+                        "msgtype": "revoke",
+                        "msgtime": _ts_ms("2026-12-16T19:21:00"),
+                        "revoke": {"pre_msgid": "shot_p_share"},
+                    },
+                }
+            ],
+            reference_date=self.ref_date,
+        )
+        record = self.repo.get_checkin_by_primary_msgid("share_video")
+        self.assertEqual(record.effective_status, CheckinStatus.PENDING_REVIEW)
+        self.assertEqual(self.repo.get_parent("p_share").total_points, 0)
+        self.assertTrue(self.repo.get_raw_message("shot_p_share").is_revoked)
+        self.assertEqual(record.related_msgids, ["shot_p_share"])
+
+    def test_live_text_pairs_with_pending_image_instead_of_earlier_video(self) -> None:
+        rows = []
+        for seq, media_type in ((1, "video"), (2, "image")):
+            rows.append(
+                {
+                    "seq": seq,
+                    "decrypted_chat_msg": {
+                        "msgid": media_type,
+                        "roomid": "room_shuoti",
+                        "from": "parent",
+                        "msgtype": media_type,
+                        "msgtime": _ts_ms(f"2026-12-16T19:0{seq}:00"),
+                        media_type: {"sdkfileid": f"sdk_{media_type}"},
+                    },
+                }
+            )
+        # 视频与图片相隔超过合并窗口，分别保留为待核验，然后补充直播话术。
+        rows[1]["decrypted_chat_msg"]["msgtime"] = _ts_ms("2026-12-16T19:10:00")
+        rows.append(
+            {
+                "seq": 3,
+                "decrypted_chat_msg": {
+                    "msgid": "share_text",
+                    "roomid": "room_shuoti",
+                    "from": "parent",
+                    "msgtype": "text",
+                    "msgtime": _ts_ms("2026-12-16T19:20:00"),
+                    "text": {
+                        "content": "张小宝同学已分享，并按要求保留分享记录、在群内发送截图"
+                    },
+                },
+            }
+        )
+        self.ingestor.process_decrypted_rows(rows, reference_date=self.ref_date)
+        self.assertEqual(
+            self.repo.get_checkin_by_primary_msgid("video").effective_points, 0
+        )
+        record = self.repo.get_checkin_by_primary_msgid("image")
+        self.assertEqual(record.related_msgids, ["share_text"])
+        self.assertEqual(record.effective_points, 10)
+
+    def test_expired_feishu_attachments_are_cleared_without_reupload_or_review_loss(
+        self,
+    ) -> None:
+        fake = FakeBitableClient()
+        text = "张小宝同学已分享，并按要求保留分享记录、在群内发送截图"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = FeishuPointsSyncService(
+                bitable=fake,
+                repo=self.repo,
+                engine=self.engine,
+                base_token="app_test",
+                summary_table_id="tbl_sum",
+                detail_table_id="tbl_det",
+                archiver=LocalMediaArchiver(
+                    Path(temp_dir), downloader=lambda sdkfileid: b"image"
+                ),
+            )
+            self.ingestor.process_decrypted_rows(
+                [
+                    _live_row(
+                        1, "expired", "old_parent", "2026-12-01T10:00:00", text, "image"
+                    ),
+                    _live_row(
+                        2,
+                        "boundary",
+                        "boundary_parent",
+                        "2026-12-02T10:00:00",
+                        text,
+                        "image",
+                    ),
+                ]
+            )
+            service.push_dirty_records_to_feishu(reference_date=date(2026, 12, 2))
+            self.assertEqual(len(fake.uploaded_files), 2)
+            expired = self.repo.get_checkin_by_primary_msgid("expired")
+            boundary = self.repo.get_checkin_by_primary_msgid("boundary")
+            by_id = {row["record_id"]: row for row in fake.tables["tbl_det"]}
+            old_fields = by_id[expired.feishu_detail_record_id]["fields"]
+            old_fields.update(
+                {
+                    "人工复核结论": "人工调分",
+                    "人工调整分值": 12,
+                    "复核原因": "已核实",
+                    "最后修改人": [{"id": "ou_review", "name": "运营"}],
+                    "最后修改时间": _ts_ms("2026-12-16T09:00:00"),
+                }
+            )
+            # 无 PG 映射的老记录也用飞书原有归属日期清理，且保留其行与人工字段。
+            orphan = fake.create_record(
+                "app_test",
+                "tbl_det",
+                {
+                    "归属日期": _ts_ms("2026-12-01T00:00:00"),
+                    "截图／附件": [{"file_token": "legacy"}],
+                    "人工复核结论": "人工判定有效",
+                },
+            )["data"]["record"]
+            no_date = fake.create_record(
+                "app_test",
+                "tbl_det",
+                {
+                    "截图／附件": [{"file_token": "undated"}],
+                },
+            )["data"]["record"]
+
+            result = service.poll_detail_records_from_feishu(
+                reference_date=self.ref_date
+            )
+            self.assertEqual(
+                result, {"manual_reviews_applied": 1, "expired_attachments_cleared": 2}
+            )
+            self.assertIsNone(old_fields["截图／附件"])
+            self.assertEqual(old_fields["人工复核结论"], "人工调分")
+            self.assertIsNone(orphan["fields"]["截图／附件"])
+            self.assertTrue(no_date["fields"]["截图／附件"])
+            self.assertTrue(
+                by_id[boundary.feishu_detail_record_id]["fields"]["截图／附件"]
+            )
+            self.assertEqual(
+                fake.last_updated_fields[expired.feishu_detail_record_id],
+                {"截图／附件": None},
+            )
+            self.assertEqual(
+                self.repo.list_audit_logs_for_checkin(expired.id)[0].operator_name,
+                "运营",
+            )
+
+            # 重跑积分同步、历史补录均不能重新上传已过期图片。
+            self.ingestor.process_decrypted_rows(
+                [
+                    _live_row(
+                        3,
+                        "backfill",
+                        "backfill_parent",
+                        "2026-12-01T12:00:00",
+                        text,
+                        "image",
+                    ),
+                ]
+            )
+            service.push_dirty_records_to_feishu(reference_date=self.ref_date)
+            self.assertEqual(len(fake.uploaded_files), 2)
+            self.assertIsNone(old_fields["截图／附件"])
+            self.assertEqual(
+                self.repo.get_checkin_by_id(expired.id).effective_points, 12
+            )
+            self.assertEqual(
+                len(self.repo.get_checkin_by_id(expired.id).media_attachments), 1
+            )
+            backfill = self.repo.get_checkin_by_primary_msgid("backfill")
+            backfill_fields = next(
+                row["fields"]
+                for row in fake.tables["tbl_det"]
+                if row["record_id"] == backfill.feishu_detail_record_id
+            )
+            self.assertNotIn("截图／附件", backfill_fields)
+            self.assertEqual(
+                service.poll_detail_records_from_feishu(reference_date=self.ref_date),
+                {"manual_reviews_applied": 0, "expired_attachments_cleared": 0},
+            )
 
     def test_scenario_6_feishu_manual_review_audit_trail_and_column_isolation(self) -> None:
         """
@@ -798,6 +1075,55 @@ class TestMemberPointsAcceptance(unittest.TestCase):
 
         self.assertEqual(p3.total_points, 10)
         self.assertEqual(len(self.repo.list_checkins_for_parent("wm_p3")), 1)
+
+    def test_daily_and_weekly_points_rollover_refresh(self) -> None:
+        """
+        测试跨天/跨周一自动滚动归零：
+        周三(2026-12-16)打卡拿 5 分 -> 当日=5, 本周=5, 累计=5；
+        次日周四(2026-12-17)未打卡 -> 当日自动变 0, 本周仍为 5, 累计=5；
+        下周一(2026-12-21)未打卡 -> 当日=0, 本周自动变 0, 累计仍为 5。
+        """
+        self.ingestor.process_decrypted_rows(
+            [
+                {
+                    "seq": 200,
+                    "decrypted_chat_msg": {
+                        "msgid": "roll_1",
+                        "roomid": "room_grade3",
+                        "from": "wm_roll",
+                        "msgtype": "text",
+                        "msgtime": _ts_ms("2026-12-16T20:00:00"),
+                        "text": {"content": "每日小知识问答第1天已完成；第1题：A｜第2题：B"},
+                    },
+                }
+            ],
+            reference_date=date(2026, 12, 16),
+        )
+        p = self.repo.get_parent("wm_roll")
+        assert p is not None
+        self.assertEqual((p.today_points, p.week_points, p.total_points), (5, 5, 5))
+        p.feishu_need_sync = False
+
+        # 同一天重复检查 -> 0 变更，不触发多余飞书同步
+        self.assertEqual(
+            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 16)), 0
+        )
+        self.assertFalse(p.feishu_need_sync)
+
+        # 跨天到周四 (2026-12-17) -> 当日归零，本周保持 5
+        self.assertEqual(
+            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 17)), 1
+        )
+        self.assertEqual((p.today_points, p.week_points, p.total_points), (0, 5, 5))
+        self.assertTrue(p.feishu_need_sync)
+
+        # 跨周到下周一 (2026-12-21) -> 本周归零，累计保持 5
+        p.feishu_need_sync = False
+        self.assertEqual(
+            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 21)), 1
+        )
+        self.assertEqual((p.today_points, p.week_points, p.total_points), (0, 0, 5))
+        self.assertTrue(p.feishu_need_sync)
 
 
 if __name__ == "__main__":
