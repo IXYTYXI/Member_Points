@@ -241,6 +241,39 @@ class ParentProfile:
 
 
 @dataclass
+class ParentRoomSummary:
+    """分群家长积分汇总（一客一群一行，仅统计该家长在本群内获得的积分，用于单群发榜）。"""
+
+    parent_id: str
+    room_id: str
+    room_name: str = ""
+    display_nickname: str = ""
+    wx_nickname: str = ""
+    student_name: str = ""
+    grade: str = ""
+
+    shuoti_count: int = 0
+    shuoti_points: int = 0
+    meiriyishi_count: int = 0
+    meiriyishi_points: int = 0
+    live_share_count: int = 0
+    live_share_points: int = 0
+    live_review_count: int = 0
+    live_review_points: int = 0
+
+    today_points: int = 0
+    week_points: int = 0
+    month_points: int = 0
+    total_points: int = 0
+    points_source_summary: str = ""
+    last_checkin_at: datetime | None = None
+
+    feishu_room_summary_record_id: str | None = None
+    feishu_need_sync: bool = True
+    feishu_synced_at: datetime | None = None
+
+
+@dataclass
 class CheckinRecord:
     id: int | None
     summary_title: str

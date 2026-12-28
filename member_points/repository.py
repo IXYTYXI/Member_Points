@@ -21,6 +21,7 @@ from member_points.models import (
     LiveSession,
     MediaItem,
     ParentProfile,
+    ParentRoomSummary,
     RawMessage,
     RoomConfig,
 )
@@ -145,6 +146,42 @@ class PointsRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_parent_room_summary(
+        self, parent_id: str, room_id: str
+    ) -> ParentRoomSummary | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_parent_room_summaries_for_parent(
+        self, parent_id: str
+    ) -> list[ParentRoomSummary]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def save_parent_room_summary(self, summary: ParentRoomSummary) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_parent_rooms_needing_feishu_sync(
+        self, limit: int = 200
+    ) -> list[ParentRoomSummary]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_parent_rooms_with_period_points(self) -> list[ParentRoomSummary]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_parent_room_feishu_synced(
+        self,
+        parent_id: str,
+        room_id: str,
+        feishu_record_id: str | None,
+        synced_at: datetime,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
     def get_checkin_by_id(self, checkin_id: int) -> CheckinRecord | None:
         raise NotImplementedError
 
@@ -201,6 +238,10 @@ class PointsRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def list_parent_ids_with_checkins(self) -> list[str]:
+        raise NotImplementedError
+
+    @abstractmethod
     def save_checkin(self, record: CheckinRecord) -> CheckinRecord:
         raise NotImplementedError
 
@@ -237,6 +278,7 @@ class InMemoryPointsRepository(PointsRepository):
         self._next_tpl_id = 1
         self.raw_messages: dict[str, RawMessage] = {}
         self.parents: dict[str, ParentProfile] = {}
+        self.parent_room_summaries: dict[tuple[str, str], ParentRoomSummary] = {}
         self.checkins: dict[int, CheckinRecord] = {}
         self._next_checkin_id = 1
         self.audit_logs: list[AuditLogEntry] = []
@@ -371,6 +413,54 @@ class InMemoryPointsRepository(PointsRepository):
             p.feishu_need_sync = False
             p.feishu_synced_at = synced_at
 
+    def get_parent_room_summary(
+        self, parent_id: str, room_id: str
+    ) -> ParentRoomSummary | None:
+        return self.parent_room_summaries.get((parent_id, room_id))
+
+    def list_parent_room_summaries_for_parent(
+        self, parent_id: str
+    ) -> list[ParentRoomSummary]:
+        return [
+            s
+            for (pid, _), s in self.parent_room_summaries.items()
+            if pid == parent_id
+        ]
+
+    def save_parent_room_summary(self, summary: ParentRoomSummary) -> None:
+        self.parent_room_summaries[(summary.parent_id, summary.room_id)] = summary
+
+    def list_parent_rooms_needing_feishu_sync(
+        self, limit: int = 200
+    ) -> list[ParentRoomSummary]:
+        items = [
+            s
+            for s in self.parent_room_summaries.values()
+            if s.feishu_need_sync
+            and (s.feishu_room_summary_record_id is not None or s.total_points > 0)
+        ]
+        return items[:limit]
+
+    def list_parent_rooms_with_period_points(self) -> list[ParentRoomSummary]:
+        return [
+            s
+            for s in self.parent_room_summaries.values()
+            if s.today_points > 0 or s.week_points > 0
+        ]
+
+    def mark_parent_room_feishu_synced(
+        self,
+        parent_id: str,
+        room_id: str,
+        feishu_record_id: str | None,
+        synced_at: datetime,
+    ) -> None:
+        s = self.parent_room_summaries.get((parent_id, room_id))
+        if s is not None:
+            s.feishu_room_summary_record_id = feishu_record_id
+            s.feishu_need_sync = False
+            s.feishu_synced_at = synced_at
+
     def get_checkin_by_id(self, checkin_id: int) -> CheckinRecord | None:
         return self.checkins.get(checkin_id)
 
@@ -456,6 +546,9 @@ class InMemoryPointsRepository(PointsRepository):
         items = [r for r in self.checkins.values() if r.parent_id == parent_id]
         items.sort(key=lambda x: (x.msg_time, x.id or 0))
         return items
+
+    def list_parent_ids_with_checkins(self) -> list[str]:
+        return sorted({r.parent_id for r in self.checkins.values() if r.parent_id})
 
     def save_checkin(self, record: CheckinRecord) -> CheckinRecord:
         if (
@@ -1088,6 +1181,165 @@ class PostgresPointsRepository(PointsRepository):
         )
 
     @staticmethod
+    def _row_to_parent_room_summary(r: dict[str, Any]) -> ParentRoomSummary:
+        return ParentRoomSummary(
+            parent_id=r["parent_id"],
+            room_id=r["room_id"],
+            room_name=r["room_name"],
+            display_nickname=r["display_nickname"],
+            wx_nickname=r["wx_nickname"],
+            student_name=r["student_name"],
+            grade=r["grade"],
+            shuoti_count=int(r["shuoti_count"]),
+            shuoti_points=int(r["shuoti_points"]),
+            meiriyishi_count=int(r["meiriyishi_count"]),
+            meiriyishi_points=int(r["meiriyishi_points"]),
+            live_share_count=int(r["live_share_count"]),
+            live_share_points=int(r["live_share_points"]),
+            live_review_count=int(r["live_review_count"]),
+            live_review_points=int(r["live_review_points"]),
+            today_points=int(r["today_points"]),
+            week_points=int(r["week_points"]),
+            month_points=int(r["month_points"]),
+            total_points=int(r["total_points"]),
+            points_source_summary=r["points_source_summary"],
+            last_checkin_at=r["last_checkin_at"],
+            feishu_room_summary_record_id=r["feishu_room_summary_record_id"],
+            feishu_need_sync=bool(r["feishu_need_sync"]),
+            feishu_synced_at=r["feishu_synced_at"],
+        )
+
+    def get_parent_room_summary(
+        self, parent_id: str, room_id: str
+    ) -> ParentRoomSummary | None:
+        row = self._get_conn().execute(
+            "SELECT * FROM parent_room_points WHERE parent_id = %s AND room_id = %s",
+            (parent_id, room_id),
+        ).fetchone()
+        return self._row_to_parent_room_summary(row) if row else None
+
+    def list_parent_room_summaries_for_parent(
+        self, parent_id: str
+    ) -> list[ParentRoomSummary]:
+        rows = self._get_conn().execute(
+            "SELECT * FROM parent_room_points WHERE parent_id = %s ORDER BY room_id ASC",
+            (parent_id,),
+        ).fetchall()
+        return [self._row_to_parent_room_summary(r) for r in rows]
+
+    def save_parent_room_summary(self, summary: ParentRoomSummary) -> None:
+        self._get_conn().execute(
+            """
+            INSERT INTO parent_room_points (
+                parent_id, room_id, room_name, display_nickname, wx_nickname,
+                student_name, grade,
+                shuoti_count, shuoti_points, meiriyishi_count, meiriyishi_points,
+                live_share_count, live_share_points, live_review_count, live_review_points,
+                today_points, week_points, month_points, total_points,
+                points_source_summary, last_checkin_at,
+                feishu_room_summary_record_id, feishu_need_sync, feishu_synced_at
+            )
+            VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s,
+                %s, %s, %s
+            )
+            ON CONFLICT (parent_id, room_id) DO UPDATE
+            SET room_name = EXCLUDED.room_name,
+                display_nickname = EXCLUDED.display_nickname,
+                wx_nickname = EXCLUDED.wx_nickname,
+                student_name = EXCLUDED.student_name,
+                grade = EXCLUDED.grade,
+                shuoti_count = EXCLUDED.shuoti_count,
+                shuoti_points = EXCLUDED.shuoti_points,
+                meiriyishi_count = EXCLUDED.meiriyishi_count,
+                meiriyishi_points = EXCLUDED.meiriyishi_points,
+                live_share_count = EXCLUDED.live_share_count,
+                live_share_points = EXCLUDED.live_share_points,
+                live_review_count = EXCLUDED.live_review_count,
+                live_review_points = EXCLUDED.live_review_points,
+                today_points = EXCLUDED.today_points,
+                week_points = EXCLUDED.week_points,
+                month_points = EXCLUDED.month_points,
+                total_points = EXCLUDED.total_points,
+                points_source_summary = EXCLUDED.points_source_summary,
+                last_checkin_at = EXCLUDED.last_checkin_at,
+                feishu_room_summary_record_id = COALESCE(
+                    EXCLUDED.feishu_room_summary_record_id,
+                    parent_room_points.feishu_room_summary_record_id
+                ),
+                feishu_need_sync = EXCLUDED.feishu_need_sync,
+                feishu_synced_at = EXCLUDED.feishu_synced_at
+            """,
+            (
+                summary.parent_id,
+                summary.room_id,
+                summary.room_name,
+                summary.display_nickname,
+                summary.wx_nickname,
+                summary.student_name,
+                summary.grade,
+                summary.shuoti_count,
+                summary.shuoti_points,
+                summary.meiriyishi_count,
+                summary.meiriyishi_points,
+                summary.live_share_count,
+                summary.live_share_points,
+                summary.live_review_count,
+                summary.live_review_points,
+                summary.today_points,
+                summary.week_points,
+                summary.month_points,
+                summary.total_points,
+                summary.points_source_summary,
+                summary.last_checkin_at,
+                summary.feishu_room_summary_record_id,
+                summary.feishu_need_sync,
+                summary.feishu_synced_at,
+            ),
+        )
+
+    def list_parent_rooms_needing_feishu_sync(
+        self, limit: int = 200
+    ) -> list[ParentRoomSummary]:
+        rows = self._get_conn().execute(
+            """
+            SELECT * FROM parent_room_points
+            WHERE feishu_need_sync = TRUE
+              AND (feishu_room_summary_record_id IS NOT NULL OR total_points > 0)
+            ORDER BY updated_at ASC
+            LIMIT %s
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_parent_room_summary(r) for r in rows]
+
+    def list_parent_rooms_with_period_points(self) -> list[ParentRoomSummary]:
+        rows = self._get_conn().execute(
+            "SELECT * FROM parent_room_points WHERE today_points > 0 OR week_points > 0"
+        ).fetchall()
+        return [self._row_to_parent_room_summary(r) for r in rows]
+
+    def mark_parent_room_feishu_synced(
+        self,
+        parent_id: str,
+        room_id: str,
+        feishu_record_id: str | None,
+        synced_at: datetime,
+    ) -> None:
+        self._get_conn().execute(
+            """
+            UPDATE parent_room_points
+            SET feishu_room_summary_record_id = %s, feishu_need_sync = FALSE, feishu_synced_at = %s
+            WHERE parent_id = %s AND room_id = %s
+            """,
+            (feishu_record_id, synced_at, parent_id, room_id),
+        )
+
+    @staticmethod
     def _row_to_checkin(r: dict[str, Any]) -> CheckinRecord:
         att = r["media_attachments"]
         if isinstance(att, str):
@@ -1237,6 +1489,12 @@ class PostgresPointsRepository(PointsRepository):
             (parent_id,),
         ).fetchall()
         return [self._row_to_checkin(r) for r in rows]
+
+    def list_parent_ids_with_checkins(self) -> list[str]:
+        rows = self._get_conn().execute(
+            "SELECT DISTINCT parent_id FROM checkin_records ORDER BY parent_id ASC"
+        ).fetchall()
+        return [str(r["parent_id"]) for r in rows if r.get("parent_id")]
 
     def save_checkin(self, record: CheckinRecord) -> CheckinRecord:
         conn = self._get_conn()

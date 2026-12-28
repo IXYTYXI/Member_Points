@@ -23,6 +23,7 @@ from member_points.models import (
     DedupScope,
     ManualStatus,
     ParentProfile,
+    ParentRoomSummary,
     RoomType,
 )
 from member_points.repository import PointsRepository
@@ -150,6 +151,7 @@ class FeishuPointsSyncService:
         template_table_id: str | None = None,
         summary_table_id: str | None = None,
         detail_table_id: str | None = None,
+        room_summary_table_id: str | None = None,
         archiver: LocalMediaArchiver | None = None,
     ) -> None:
         self.bitable = bitable
@@ -159,15 +161,16 @@ class FeishuPointsSyncService:
         self.template_table_id = template_table_id
         self.summary_table_id = summary_table_id
         self.detail_table_id = detail_table_id
+        self.room_summary_table_id = room_summary_table_id
         self.archiver = archiver
 
     # ------------------------------------------------------------------
-    # 1. 多维表格三表及双向关联字段一键初始化
+    # 1. 多维表格核心表及双向关联字段一键初始化
     # ------------------------------------------------------------------
     def setup_tables_and_fields(self) -> dict[str, str]:
         """
-        在 base_token 下按需创建或补齐 3 张核心表及全部字段（含双向关联字段）。
-        返回 {"template_table_id": ..., "summary_table_id": ..., "detail_table_id": ...}。
+        在 base_token 下按需创建或补齐 4 张核心表及全部字段（含双向关联字段与《分群家长积分榜》）。
+        返回 {"template_table_id": ..., "summary_table_id": ..., "detail_table_id": ..., "room_summary_table_id": ...}。
         """
         raw_tables = self.bitable.list_tables(self.base_token, page_size=100)
         existing_tables = {
@@ -183,13 +186,15 @@ class FeishuPointsSyncService:
             resp = self.bitable.create_table(self.base_token, name=default_name)
             return str((resp.get("data") or {}).get("table_id") or "")
 
-        tpl_tid = get_or_create_table(self.template_table_id, "活动模板配置表")
+        tpl_tid = get_or_create_table(self.template_table_id, "打卡模板与规则配置表")
         sum_tid = get_or_create_table(self.summary_table_id, "家长积分汇总表")
         det_tid = get_or_create_table(self.detail_table_id, "积分明细表")
+        room_sum_tid = get_or_create_table(self.room_summary_table_id, "分群家长积分榜")
 
         self.template_table_id = tpl_tid
         self.summary_table_id = sum_tid
         self.detail_table_id = det_tid
+        self.room_summary_table_id = room_sum_tid
 
         self._ensure_fields(tpl_tid, primary_name="模板名称", specs=self._template_field_specs())
         self._ensure_fields(sum_tid, primary_name="家长显示名", specs=self._summary_field_specs())
@@ -198,13 +203,20 @@ class FeishuPointsSyncService:
             primary_name="明细摘要",
             specs=self._detail_field_specs(summary_table_id=sum_tid),
         )
+        self._ensure_fields(
+            room_sum_tid,
+            primary_name="家长显示名",
+            specs=self._room_summary_field_specs(),
+        )
         self._clear_initial_blank_rows(sum_tid, key_field="家长唯一ID")
         self._clear_initial_blank_rows(det_tid, key_field="原始消息ID")
+        self._clear_initial_blank_rows(room_sum_tid, key_field="家长唯一ID")
 
         return {
             "template_table_id": tpl_tid,
             "summary_table_id": sum_tid,
             "detail_table_id": det_tid,
+            "room_summary_table_id": room_sum_tid,
         }
 
     def _clear_initial_blank_rows(self, table_id: str, *, key_field: str) -> None:
@@ -407,6 +419,37 @@ class FeishuPointsSyncService:
                 "type": 5,
                 "property": {"date_formatter": "yyyy/MM/dd HH:mm", "auto_fill": False},
             },
+        ]
+
+    @staticmethod
+    def _room_summary_field_specs() -> list[dict[str, Any]]:
+        """《分群家长积分榜》字段定义：仅统计家长在本群获得的积分，按群分组排榜便于直接截图发群。"""
+        num = {"formatter": "0"}
+        return [
+            {"field_name": "群名称", "type": 3, "property": {"options": []}},
+            {"field_name": "群内昵称", "type": 1},
+            {"field_name": "微信昵称", "type": 1},
+            {"field_name": "学生姓名", "type": 1},
+            {"field_name": "年级", "type": 1},
+            {"field_name": "本群累计积分", "type": 2, "property": num},
+            {"field_name": "本群本周积分", "type": 2, "property": num},
+            {"field_name": "本群当日积分", "type": 2, "property": num},
+            {"field_name": "本群说题次数", "type": 2, "property": num},
+            {"field_name": "本群说题积分", "type": 2, "property": num},
+            {"field_name": "本群每日一识次数", "type": 2, "property": num},
+            {"field_name": "本群每日一识积分", "type": 2, "property": num},
+            {"field_name": "本群直播分享次数", "type": 2, "property": num},
+            {"field_name": "本群直播分享积分", "type": 2, "property": num},
+            {"field_name": "本群直播心得次数", "type": 2, "property": num},
+            {"field_name": "本群直播心得积分", "type": 2, "property": num},
+            {"field_name": "本群积分明细", "type": 1},
+            {
+                "field_name": "最近打卡时间",
+                "type": 5,
+                "property": {"date_formatter": "yyyy/MM/dd HH:mm", "auto_fill": False},
+            },
+            {"field_name": "家长唯一ID", "type": 1},
+            {"field_name": "群ID", "type": 1},
         ]
 
     @staticmethod
@@ -682,14 +725,16 @@ class FeishuPointsSyncService:
     ) -> dict[str, int]:
         """
         先同步《家长积分汇总表》确保拿到每位家长的 feishu_summary_record_id，
-        再同步《积分明细表》并自动建立双向关联与上传附件。
+        再同步《分群家长积分榜》与《积分明细表》并自动建立双向关联与上传附件。
         """
         parents_synced = self._push_dirty_parents(limit=batch_limit)
+        room_parents_synced = self._push_dirty_parent_rooms(limit=batch_limit)
         checkins_synced = self._push_dirty_checkins(
             limit=batch_limit, attachment_cutoff=self._attachment_cutoff(reference_date)
         )
         return {
             "parents_synced": parents_synced,
+            "room_parents_synced": room_parents_synced,
             "checkins_synced": checkins_synced,
         }
 
@@ -898,6 +943,179 @@ class FeishuPointsSyncService:
             "有效积分来源明细": p.points_source_summary,
         }
         last_ms = _dt_to_ms(p.last_checkin_at)
+        if last_ms is not None:
+            fields["最近打卡时间"] = last_ms
+        return fields
+
+    def _push_dirty_parent_rooms(self, *, limit: int) -> int:
+        """同步《分群家长积分榜》：仅展示本群累计积分 > 0 的活跃家长；若撤回/驳回后归零则自动移除。"""
+        if not self.room_summary_table_id:
+            return 0
+        dirty = self.repo.list_parent_rooms_needing_feishu_sync(limit=limit)
+        if not dirty:
+            return 0
+
+        count = 0
+        now_dt = datetime.now(timezone.utc)
+        to_create: list[tuple[ParentRoomSummary, dict[str, Any]]] = []
+        to_update: list[tuple[ParentRoomSummary, dict[str, Any]]] = []
+        to_delete: list[ParentRoomSummary] = []
+
+        for s in dirty:
+            if s.total_points <= 0:
+                if s.feishu_room_summary_record_id:
+                    to_delete.append(s)
+                else:
+                    self.repo.mark_parent_room_feishu_synced(
+                        s.parent_id, s.room_id, None, now_dt
+                    )
+                continue
+            fields = self._build_parent_room_feishu_fields(s)
+            if s.feishu_room_summary_record_id:
+                to_update.append((s, fields))
+            else:
+                to_create.append((s, fields))
+
+        if to_delete:
+            if hasattr(self.bitable, "batch_delete_records"):
+                for i in range(0, len(to_delete), 100):
+                    chunk = to_delete[i : i + 100]
+                    rids = [
+                        s.feishu_room_summary_record_id
+                        for s in chunk
+                        if s.feishu_room_summary_record_id
+                    ]
+                    if rids:
+                        self.bitable.batch_delete_records(
+                            self.base_token, self.room_summary_table_id, rids
+                        )
+                    for s in chunk:
+                        self.repo.mark_parent_room_feishu_synced(
+                            s.parent_id, s.room_id, None, now_dt
+                        )
+                        count += 1
+            else:
+                for s in to_delete:
+                    assert s.feishu_room_summary_record_id is not None
+                    self.bitable.update_record(
+                        self.base_token,
+                        self.room_summary_table_id,
+                        s.feishu_room_summary_record_id,
+                        self._build_parent_room_feishu_fields(s),
+                    )
+                    self.repo.mark_parent_room_feishu_synced(
+                        s.parent_id,
+                        s.room_id,
+                        s.feishu_room_summary_record_id,
+                        now_dt,
+                    )
+                    count += 1
+
+        if to_update:
+            if hasattr(self.bitable, "batch_update_records"):
+                for i in range(0, len(to_update), 100):
+                    chunk = to_update[i : i + 100]
+                    self.bitable.batch_update_records(
+                        self.base_token,
+                        self.room_summary_table_id,
+                        [
+                            {
+                                "record_id": s.feishu_room_summary_record_id,
+                                "fields": f,
+                            }
+                            for s, f in chunk
+                        ],
+                    )
+                    for s, _ in chunk:
+                        if s.feishu_room_summary_record_id:
+                            self.repo.mark_parent_room_feishu_synced(
+                                s.parent_id,
+                                s.room_id,
+                                s.feishu_room_summary_record_id,
+                                now_dt,
+                            )
+                            count += 1
+            else:
+                for s, fields in to_update:
+                    assert s.feishu_room_summary_record_id is not None
+                    self.bitable.update_record(
+                        self.base_token,
+                        self.room_summary_table_id,
+                        s.feishu_room_summary_record_id,
+                        fields,
+                    )
+                    self.repo.mark_parent_room_feishu_synced(
+                        s.parent_id,
+                        s.room_id,
+                        s.feishu_room_summary_record_id,
+                        now_dt,
+                    )
+                    count += 1
+
+        if to_create:
+            if hasattr(self.bitable, "batch_create_records"):
+                for i in range(0, len(to_create), 100):
+                    chunk = to_create[i : i + 100]
+                    resp = self.bitable.batch_create_records(
+                        self.base_token,
+                        self.room_summary_table_id,
+                        [{"fields": f} for _, f in chunk],
+                    )
+                    created_recs = ((resp.get("data") or {}).get("records")) or []
+                    for (s, _), item in zip(chunk, created_recs):
+                        rid = str((item or {}).get("record_id") or "")
+                        if rid:
+                            self.repo.mark_parent_room_feishu_synced(
+                                s.parent_id, s.room_id, rid, now_dt
+                            )
+                            count += 1
+            else:
+                for s, fields in to_create:
+                    resp = self.bitable.create_record(
+                        self.base_token, self.room_summary_table_id, fields
+                    )
+                    rid = str(
+                        ((resp.get("data") or {}).get("record") or {}).get("record_id")
+                        or ""
+                    )
+                    if rid:
+                        self.repo.mark_parent_room_feishu_synced(
+                            s.parent_id, s.room_id, rid, now_dt
+                        )
+                        count += 1
+
+        return count
+
+    @staticmethod
+    def _build_parent_room_feishu_fields(s: ParentRoomSummary) -> dict[str, Any]:
+        base_name = s.display_nickname or s.wx_nickname or s.parent_id
+        tag_parts = [x for x in (s.grade, s.student_name) if x]
+        display_title = f"{base_name}（{'·'.join(tag_parts)}）" if tag_parts else base_name
+        room_label = (s.room_name or s.room_id).strip()
+
+        fields: dict[str, Any] = {
+            "家长显示名": display_title,
+            "群名称": room_label,
+            "群内昵称": s.display_nickname,
+            "微信昵称": s.wx_nickname,
+            "学生姓名": s.student_name,
+            "年级": s.grade,
+            "本群累计积分": s.total_points,
+            "本群本周积分": s.week_points,
+            "本群当日积分": s.today_points,
+            "本群说题次数": s.shuoti_count,
+            "本群说题积分": s.shuoti_points,
+            "本群每日一识次数": s.meiriyishi_count,
+            "本群每日一识积分": s.meiriyishi_points,
+            "本群直播分享次数": s.live_share_count,
+            "本群直播分享积分": s.live_share_points,
+            "本群直播心得次数": s.live_review_count,
+            "本群直播心得积分": s.live_review_points,
+            "本群积分明细": s.points_source_summary,
+            "家长唯一ID": s.parent_id,
+            "群ID": s.room_id,
+        }
+        last_ms = _dt_to_ms(s.last_checkin_at)
         if last_ms is not None:
             fields["最近打卡时间"] = last_ms
         return fields

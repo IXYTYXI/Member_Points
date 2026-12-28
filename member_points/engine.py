@@ -20,6 +20,7 @@ from member_points.models import (
     ManualStatus,
     MediaItem,
     ParentProfile,
+    ParentRoomSummary,
     RawMessage,
     RoomConfig,
 )
@@ -861,14 +862,168 @@ class PointsEngine:
         parent.feishu_need_sync = True
 
         self.repo.save_parent(parent)
+        self._recalculate_parent_room_summaries(
+            parent, records, ref_date=ref_date
+        )
         return parent
+
+    def backfill_parent_room_summaries(
+        self, *, reference_date: date | None = None
+    ) -> dict[str, int]:
+        """基于现有 checkin_records 全量回填分群家长积分汇总（不改动家长总表与明细表同步状态）。"""
+        ref_date = reference_date or datetime.now(TZ_SH).date()
+        parent_ids = self.repo.list_parent_ids_with_checkins()
+        total_rows = 0
+        scored_rows = 0
+        for pid in parent_ids:
+            parent = self.repo.get_parent(pid) or ParentProfile(parent_id=pid)
+            records = self.repo.list_checkins_for_parent(pid)
+            summaries = self._recalculate_parent_room_summaries(
+                parent, records, ref_date=ref_date
+            )
+            total_rows += len(summaries)
+            scored_rows += sum(1 for s in summaries if s.total_points > 0)
+        return {
+            "parents_scanned": len(parent_ids),
+            "parent_room_rows": total_rows,
+            "scored_parent_room_rows": scored_rows,
+        }
+
+    def _recalculate_parent_room_summaries(
+        self,
+        parent: ParentProfile,
+        records: list[CheckinRecord],
+        *,
+        ref_date: date,
+    ) -> list[ParentRoomSummary]:
+        """按 (家长, 群) 粒度独立重算每个群内获得的积分，绝不混入其他群积分。"""
+        ref_iso_year, ref_iso_week, _ = ref_date.isocalendar()
+        existing_by_room = {
+            s.room_id: s
+            for s in self.repo.list_parent_room_summaries_for_parent(parent.parent_id)
+        }
+        room_ids = sorted(
+            {r.room_id for r in records if r.room_id} | set(existing_by_room.keys())
+        )
+        if not room_ids:
+            return []
+
+        active_rooms = self.repo.get_active_rooms()
+        out: list[ParentRoomSummary] = []
+
+        for rid in room_ids:
+            room_records = [r for r in records if r.room_id == rid]
+            valid_room_records = [
+                r
+                for r in room_records
+                if r.effective_status == CheckinStatus.VALID and r.effective_points > 0
+            ]
+            existing = existing_by_room.get(rid)
+
+            shuoti_c = shuoti_p = 0
+            meiri_c = meiri_p = 0
+            share_c = share_p = 0
+            review_c = review_p = 0
+            today_p = week_p = month_p = total_p = 0
+            last_dt: datetime | None = None
+            source_lines: list[str] = []
+
+            for r in valid_room_records:
+                pts = r.effective_points
+                total_p += pts
+                if r.action_type == ActionType.SHUOTI:
+                    shuoti_c += max(1, pts // 10)
+                    shuoti_p += pts
+                elif r.action_type == ActionType.MEIRIYISHI:
+                    meiri_c += 1
+                    meiri_p += pts
+                elif r.action_type == ActionType.LIVE_SHARE:
+                    share_c += 1
+                    share_p += pts
+                elif r.action_type == ActionType.LIVE_REVIEW:
+                    review_c += 1
+                    review_p += pts
+
+                if r.biz_date == ref_date:
+                    today_p += pts
+                ry, rw, _ = r.biz_date.isocalendar()
+                if (ry, rw) == (ref_iso_year, ref_iso_week):
+                    week_p += pts
+                if (r.biz_date.year, r.biz_date.month) == (ref_date.year, ref_date.month):
+                    month_p += pts
+
+                if last_dt is None or r.msg_time > last_dt:
+                    last_dt = r.msg_time
+
+                local_ts = r.msg_time.astimezone(TZ_SH).strftime("%m-%d %H:%M")
+                source_lines.append(
+                    f"{local_ts}｜{ActionType.label(r.action_type)}｜+{pts}分"
+                )
+
+            room_name = next(
+                (r.room_name.strip() for r in reversed(room_records) if r.room_name.strip()),
+                "",
+            )
+            if not room_name and existing and existing.room_name:
+                room_name = existing.room_name
+            if not room_name and rid in active_rooms:
+                room_name = active_rooms[rid].room_name
+
+            group_nick = (parent.group_nicknames.get(rid) or "").strip()
+            if not group_nick:
+                group_nick = next(
+                    (
+                        r.display_nickname.strip()
+                        for r in reversed(room_records)
+                        if r.display_nickname.strip()
+                    ),
+                    "",
+                )
+            display_nickname = group_nick or parent.wx_nickname or parent.parent_id
+
+            need_sync = bool(
+                total_p > 0
+                or (existing is not None and existing.feishu_room_summary_record_id is not None)
+            )
+            summary = ParentRoomSummary(
+                parent_id=parent.parent_id,
+                room_id=rid,
+                room_name=room_name,
+                display_nickname=display_nickname,
+                wx_nickname=parent.wx_nickname,
+                student_name=parent.student_name,
+                grade=parent.grade,
+                shuoti_count=shuoti_c,
+                shuoti_points=shuoti_p,
+                meiriyishi_count=meiri_c,
+                meiriyishi_points=meiri_p,
+                live_share_count=share_c,
+                live_share_points=share_p,
+                live_review_count=review_c,
+                live_review_points=review_p,
+                today_points=today_p,
+                week_points=week_p,
+                month_points=month_p,
+                total_points=total_p,
+                points_source_summary="\n".join(source_lines[-50:]),
+                last_checkin_at=last_dt,
+                feishu_room_summary_record_id=(
+                    existing.feishu_room_summary_record_id if existing else None
+                ),
+                feishu_need_sync=need_sync,
+                feishu_synced_at=existing.feishu_synced_at if existing else None,
+            )
+            self.repo.save_parent_room_summary(summary)
+            out.append(summary)
+
+        return out
 
     def refresh_stale_period_summaries(
         self, *, reference_date: date | None = None
     ) -> int:
         """
         跨天/跨周自动滚动检查：
-        对当前 today_points > 0 或 week_points > 0 的家长按最新自然日 (reference_date) 校验周期积分；
+        对当前 today_points > 0 或 week_points > 0 的家长（及分群积分行）按最新自然日 (reference_date) 校验周期积分；
         仅当周期积分确实发生变化（如过零点后昨日的“当日积分”应归零、周一过零点后上周的“本周积分”应归零）时，
         才落库并置 feishu_need_sync=True，平时无变化不产生任何多余飞书 API 调用。
         """
@@ -876,9 +1031,11 @@ class PointsEngine:
         ref_iso_year, ref_iso_week, _ = ref_date.isocalendar()
         candidates = self.repo.list_parents_with_period_points()
         refreshed = 0
+        records_cache: dict[str, list[CheckinRecord]] = {}
 
         for parent in candidates:
             records = self.repo.list_checkins_for_parent(parent.parent_id)
+            records_cache[parent.parent_id] = records
             valid_records = [
                 r
                 for r in records
@@ -907,6 +1064,44 @@ class PointsEngine:
                 parent.month_points = month_p
                 parent.feishu_need_sync = True
                 self.repo.save_parent(parent)
+                refreshed += 1
+
+        room_candidates = self.repo.list_parent_rooms_with_period_points()
+        for summary in room_candidates:
+            records = records_cache.get(summary.parent_id)
+            if records is None:
+                records = self.repo.list_checkins_for_parent(summary.parent_id)
+                records_cache[summary.parent_id] = records
+            valid_room_records = [
+                r
+                for r in records
+                if r.room_id == summary.room_id
+                and r.effective_status == CheckinStatus.VALID
+                and r.effective_points > 0
+            ]
+            today_p = 0
+            week_p = 0
+            month_p = 0
+            for r in valid_room_records:
+                pts = r.effective_points
+                if r.biz_date == ref_date:
+                    today_p += pts
+                ry, rw, _ = r.biz_date.isocalendar()
+                if (ry, rw) == (ref_iso_year, ref_iso_week):
+                    week_p += pts
+                if (r.biz_date.year, r.biz_date.month) == (ref_date.year, ref_date.month):
+                    month_p += pts
+
+            if (
+                today_p != summary.today_points
+                or week_p != summary.week_points
+                or month_p != summary.month_points
+            ):
+                summary.today_points = today_p
+                summary.week_points = week_p
+                summary.month_points = month_p
+                summary.feishu_need_sync = True
+                self.repo.save_parent_room_summary(summary)
                 refreshed += 1
 
         return refreshed

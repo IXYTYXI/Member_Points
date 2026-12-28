@@ -22,6 +22,7 @@ class MemberPointsConfig:
     feishu_template_table_id: str | None = None
     feishu_detail_table_id: str | None = None
     feishu_summary_table_id: str | None = None
+    feishu_room_summary_table_id: str | None = None
 
     @classmethod
     def from_env(cls, *, require_db: bool = True) -> "MemberPointsConfig":
@@ -49,4 +50,5 @@ class MemberPointsConfig:
             feishu_template_table_id=os.environ.get("FEISHU_POINTS_TEMPLATE_TABLE_ID", "").strip() or None,
             feishu_detail_table_id=os.environ.get("FEISHU_POINTS_DETAIL_TABLE_ID", "").strip() or None,
             feishu_summary_table_id=os.environ.get("FEISHU_POINTS_SUMMARY_TABLE_ID", "").strip() or None,
+            feishu_room_summary_table_id=os.environ.get("FEISHU_POINTS_ROOM_SUMMARY_TABLE_ID", "").strip() or None,
         )

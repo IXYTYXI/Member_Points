@@ -91,6 +91,7 @@ def cmd_setup_feishu(args: argparse.Namespace) -> int:
         template_table_id=mp_cfg.feishu_template_table_id,
         summary_table_id=mp_cfg.feishu_summary_table_id,
         detail_table_id=mp_cfg.feishu_detail_table_id,
+        room_summary_table_id=mp_cfg.feishu_room_summary_table_id,
     )
     tids = sync_svc.setup_tables_and_fields()
     seeded_feishu = sync_svc.seed_templates_to_feishu_if_empty()
@@ -105,7 +106,8 @@ def cmd_setup_feishu(args: argparse.Namespace) -> int:
                     f"FEISHU_POINTS_BASE_TOKEN={base_token}\n"
                     f"FEISHU_POINTS_TEMPLATE_TABLE_ID={tids['template_table_id']}\n"
                     f"FEISHU_POINTS_SUMMARY_TABLE_ID={tids['summary_table_id']}\n"
-                    f"FEISHU_POINTS_DETAIL_TABLE_ID={tids['detail_table_id']}"
+                    f"FEISHU_POINTS_DETAIL_TABLE_ID={tids['detail_table_id']}\n"
+                    f"FEISHU_POINTS_ROOM_SUMMARY_TABLE_ID={tids['room_summary_table_id']}"
                 ),
             },
             ensure_ascii=False,
@@ -143,6 +145,7 @@ def cmd_run_sync(args: argparse.Namespace) -> int:
                 template_table_id=mp_cfg.feishu_template_table_id,
                 summary_table_id=mp_cfg.feishu_summary_table_id,
                 detail_table_id=mp_cfg.feishu_detail_table_id,
+                room_summary_table_id=mp_cfg.feishu_room_summary_table_id,
                 archiver=LocalMediaArchiver(mp_cfg.media_archive_dir),
             )
             if not args.dry_run:
@@ -246,6 +249,24 @@ def cmd_reprocess_raw(args: argparse.Namespace) -> int:
         repo.close()
 
 
+def cmd_backfill_room_points(args: argparse.Namespace) -> int:
+    """基于现有 checkin_records 回填 parent_room_points 分群积分汇总表（不改动家长总表与明细表同步状态）。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    mp_cfg = MemberPointsConfig.from_env(require_db=True)
+    repo = PostgresPointsRepository(mp_cfg.database_url)
+    try:
+        repo.apply_schema_file(_project_root() / "sql" / "001_init_member_points.sql")
+        engine = PointsEngine(repo)
+        stats = engine.backfill_parent_room_summaries(reference_date=today_sh)
+        print(json.dumps({"ok": True, "reference_date": today_sh.isoformat(), **stats}, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        repo.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="周老师铁粉积分系统核心命令")
     sub = p.add_subparsers(dest="subcommand", required=True)
@@ -277,6 +298,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="重置模板表为最新默认种子模板后再重算",
     )
 
+    sub.add_parser("backfill-room-points", help="回填分群家长积分汇总表 parent_room_points")
+
     return p
 
 
@@ -291,4 +314,6 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run_sync(args)
     if args.subcommand == "reprocess-raw":
         return cmd_reprocess_raw(args)
+    if args.subcommand == "backfill-room-points":
+        return cmd_backfill_room_points(args)
     raise ValueError(f"未知子命令: {args.subcommand}")

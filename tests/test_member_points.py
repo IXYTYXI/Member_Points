@@ -64,10 +64,22 @@ class FakeBitableClient:
             "tbl_tpl": [],
             "tbl_sum": [],
             "tbl_det": [],
+            "tbl_room_sum": [],
         }
         self._seq = 1
         self.uploaded_files: list[tuple[str, int]] = []
         self.last_updated_fields: dict[str, dict[str, Any]] = {}
+
+    def batch_delete_records(
+        self, app_token: str, table_id: str, record_ids: list[str]
+    ) -> dict[str, Any]:
+        id_set = set(record_ids)
+        self.tables[table_id] = [
+            item
+            for item in self.tables.get(table_id, [])
+            if item.get("record_id") not in id_set
+        ]
+        return {"code": 0, "data": {}}
 
     def upload_bitable_media(self, app_token: str, file_name: str, content: bytes) -> str:
         self.uploaded_files.append((file_name, len(content)))
@@ -1100,30 +1112,166 @@ class TestMemberPointsAcceptance(unittest.TestCase):
             reference_date=date(2026, 12, 16),
         )
         p = self.repo.get_parent("wm_roll")
-        assert p is not None
+        pr = self.repo.get_parent_room_summary("wm_roll", "room_grade3")
+        assert p is not None and pr is not None
         self.assertEqual((p.today_points, p.week_points, p.total_points), (5, 5, 5))
+        self.assertEqual((pr.today_points, pr.week_points, pr.total_points), (5, 5, 5))
         p.feishu_need_sync = False
+        pr.feishu_need_sync = False
 
         # 同一天重复检查 -> 0 变更，不触发多余飞书同步
         self.assertEqual(
             self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 16)), 0
         )
         self.assertFalse(p.feishu_need_sync)
+        self.assertFalse(pr.feishu_need_sync)
 
-        # 跨天到周四 (2026-12-17) -> 当日归零，本周保持 5
+        # 跨天到周四 (2026-12-17) -> 家长总表与分群榜单的当日积分同步归零，本周保持 5
         self.assertEqual(
-            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 17)), 1
+            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 17)), 2
         )
         self.assertEqual((p.today_points, p.week_points, p.total_points), (0, 5, 5))
+        self.assertEqual((pr.today_points, pr.week_points, pr.total_points), (0, 5, 5))
         self.assertTrue(p.feishu_need_sync)
+        self.assertTrue(pr.feishu_need_sync)
 
         # 跨周到下周一 (2026-12-21) -> 本周归零，累计保持 5
         p.feishu_need_sync = False
+        pr.feishu_need_sync = False
         self.assertEqual(
-            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 21)), 1
+            self.engine.refresh_stale_period_summaries(reference_date=date(2026, 12, 21)), 2
         )
         self.assertEqual((p.today_points, p.week_points, p.total_points), (0, 0, 5))
+        self.assertEqual((pr.today_points, pr.week_points, pr.total_points), (0, 0, 5))
         self.assertTrue(p.feishu_need_sync)
+        self.assertTrue(pr.feishu_need_sync)
+
+    def test_per_group_leaderboard_only_counts_own_group_and_excludes_zero_point_parents(
+        self,
+    ) -> None:
+        """
+        分群家长积分榜专项测试：
+        1. 同一家长 A 同时在说题群(+10分)和三年级群(+5分)打卡 -> 《分群家长积分榜》生成 2 行，
+           分别只展示各自群内获得的积分(10分 vs 5分)与各自群昵称，绝不混入跨群积分；
+        2. 家长 B 在三年级群仅发了一条待核验/0分消息 -> 不进入《分群家长积分榜》，保持截图版面干净；
+        3. 若家长 A 撤回说题群唯一打卡导致该群积分归零 -> 同步飞书时自动从该群榜单移除。
+        """
+        rows = [
+            {
+                "seq": 301,
+                "decrypted_chat_msg": {
+                    "msgid": "rg_m1",
+                    "roomid": "room_shuoti",
+                    "from": "wm_parent_A",
+                    "msgtype": "mixed",
+                    "msgtime": _ts_ms("2026-12-16T19:00:00"),
+                    "mixed": {
+                        "item": [
+                            {
+                                "type": "text",
+                                "content": '{"content":"日积跬步，以至千里，三年级张小宝同学，说题打卡第8天"}',
+                            },
+                            {
+                                "type": "video",
+                                "content": '{"sdkfileid":"sdk_rg_v1","md5sum":"md5_rg_v1"}',
+                            },
+                        ]
+                    },
+                },
+            },
+            {
+                "seq": 302,
+                "decrypted_chat_msg": {
+                    "msgid": "rg_m2",
+                    "roomid": "room_grade3",
+                    "from": "wm_parent_A",
+                    "msgtype": "text",
+                    "msgtime": _ts_ms("2026-12-16T20:10:00"),
+                    "text": {"content": "每日小知识问答第12天已完成；第1题：C｜第2题：B"},
+                },
+            },
+            {
+                "seq": 303,
+                "decrypted_chat_msg": {
+                    "msgid": "rg_m3_zero",
+                    "roomid": "room_shuoti",
+                    "from": "wm_parent_zero",
+                    "msgtype": "text",
+                    "msgtime": _ts_ms("2026-12-16T20:20:00"),
+                    "text": {"content": "日积跬步，以至千里，三年级王小虎同学，说题打卡但没发视频"},
+                },
+            },
+        ]
+        self.ingestor.process_decrypted_rows(rows, reference_date=self.ref_date)
+
+        # 验证仓储层：A 在两个群分别只记 10 分和 5 分；个人总表仍为 15 分
+        parent_a = self.repo.get_parent("wm_parent_A")
+        assert parent_a is not None
+        self.assertEqual(parent_a.total_points, 15)
+
+        room_st = self.repo.get_parent_room_summary("wm_parent_A", "room_shuoti")
+        room_g3 = self.repo.get_parent_room_summary("wm_parent_A", "room_grade3")
+        room_zero = self.repo.get_parent_room_summary("wm_parent_zero", "room_shuoti")
+        assert room_st is not None and room_g3 is not None and room_zero is not None
+        self.assertEqual(room_st.total_points, 10)
+        self.assertEqual(room_st.shuoti_points, 10)
+        self.assertEqual(room_st.meiriyishi_points, 0)
+        self.assertEqual(room_st.display_nickname, "三年级张小宝妈妈")
+
+        self.assertEqual(room_g3.total_points, 5)
+        self.assertEqual(room_g3.shuoti_points, 0)
+        self.assertEqual(room_g3.meiriyishi_points, 5)
+        self.assertEqual(room_g3.display_nickname, "张小宝家长")
+        self.assertEqual(room_zero.total_points, 0)
+
+        # 推送飞书：0 分家长不会写入《分群家长积分榜》，只有 A 的 2 条分群记录上榜
+        fake_bitable = FakeBitableClient()
+        sync_svc = FeishuPointsSyncService(
+            bitable=fake_bitable,  # type: ignore[arg-type]
+            repo=self.repo,
+            engine=self.engine,
+            base_token="app_test",
+            template_table_id="tbl_tpl",
+            summary_table_id="tbl_sum",
+            detail_table_id="tbl_det",
+            room_summary_table_id="tbl_room_sum",
+        )
+        push_res = sync_svc.push_dirty_records_to_feishu(reference_date=self.ref_date)
+        self.assertEqual(push_res["room_parents_synced"], 2)
+        self.assertEqual(len(fake_bitable.tables["tbl_room_sum"]), 2)
+        by_group = {
+            r["fields"]["群名称"]: r["fields"]
+            for r in fake_bitable.tables["tbl_room_sum"]
+        }
+        self.assertEqual(by_group["【小学】洋葱说题打卡群"]["本群累计积分"], 10)
+        self.assertEqual(by_group["洋葱学园三年级会员群-群1"]["本群累计积分"], 5)
+
+        # 撤回说题群唯一打卡 -> 说题群积分归零，推送后从说题群榜单自动移除，三年级群 5 分仍保留
+        self.ingestor.process_decrypted_rows(
+            [
+                {
+                    "seq": 304,
+                    "decrypted_chat_msg": {
+                        "msgid": "rg_rev_1",
+                        "roomid": "room_shuoti",
+                        "from": "wm_parent_A",
+                        "msgtype": "revoke",
+                        "msgtime": _ts_ms("2026-12-16T20:25:00"),
+                        "revoke": {"pre_msgid": "rg_m1"},
+                    },
+                }
+            ],
+            reference_date=self.ref_date,
+        )
+        sync_svc.push_dirty_records_to_feishu(reference_date=self.ref_date)
+        self.assertEqual(len(fake_bitable.tables["tbl_room_sum"]), 1)
+        self.assertEqual(
+            fake_bitable.tables["tbl_room_sum"][0]["fields"]["群名称"],
+            "洋葱学园三年级会员群-群1",
+        )
+        self.assertEqual(
+            fake_bitable.tables["tbl_room_sum"][0]["fields"]["本群累计积分"], 5
+        )
 
 
 if __name__ == "__main__":

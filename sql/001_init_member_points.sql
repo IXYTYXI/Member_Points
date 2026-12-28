@@ -165,6 +165,53 @@ CREATE TRIGGER trg_parents_updated_at
 BEFORE UPDATE ON parents
 FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- ============================================================================
+-- 5b. 分群家长积分汇总表（一客一群一行，仅统计家长在该群获得的积分，对应飞书《分群家长积分榜》）
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS parent_room_points (
+    parent_id                       TEXT NOT NULL REFERENCES parents(parent_id) ON DELETE CASCADE,
+    room_id                         TEXT NOT NULL,
+    room_name                       TEXT NOT NULL DEFAULT '',
+    display_nickname                TEXT NOT NULL DEFAULT '',
+    wx_nickname                     TEXT NOT NULL DEFAULT '',
+    student_name                    TEXT NOT NULL DEFAULT '',
+    grade                           TEXT NOT NULL DEFAULT '',
+
+    shuoti_count                    INT NOT NULL DEFAULT 0,
+    shuoti_points                   INT NOT NULL DEFAULT 0,
+    meiriyishi_count                INT NOT NULL DEFAULT 0,
+    meiriyishi_points               INT NOT NULL DEFAULT 0,
+    live_share_count                INT NOT NULL DEFAULT 0,
+    live_share_points               INT NOT NULL DEFAULT 0,
+    live_review_count               INT NOT NULL DEFAULT 0,
+    live_review_points              INT NOT NULL DEFAULT 0,
+
+    today_points                    INT NOT NULL DEFAULT 0,
+    week_points                     INT NOT NULL DEFAULT 0,
+    month_points                    INT NOT NULL DEFAULT 0,
+    total_points                    INT NOT NULL DEFAULT 0,
+    points_source_summary           TEXT NOT NULL DEFAULT '',
+    last_checkin_at                 TIMESTAMPTZ,
+
+    feishu_room_summary_record_id   TEXT UNIQUE,
+    feishu_need_sync                BOOLEAN NOT NULL DEFAULT TRUE,
+    feishu_synced_at                TIMESTAMPTZ,
+
+    created_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (parent_id, room_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_parent_room_points_feishu_sync
+    ON parent_room_points (feishu_need_sync) WHERE feishu_need_sync = TRUE;
+CREATE INDEX IF NOT EXISTS idx_parent_room_points_room_rank
+    ON parent_room_points (room_id, total_points DESC, week_points DESC);
+
+DROP TRIGGER IF EXISTS trg_parent_room_points_updated_at ON parent_room_points;
+CREATE TRIGGER trg_parent_room_points_updated_at
+BEFORE UPDATE ON parent_room_points
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 -- 直播观看时长核验明细（依赖 live_sessions 与 parents）
 CREATE TABLE IF NOT EXISTS live_watch_records (
     id                  BIGSERIAL PRIMARY KEY,

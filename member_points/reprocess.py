@@ -39,6 +39,39 @@ def reprocess_raw(
             "ALTER TABLE checkin_records ADD COLUMN IF NOT EXISTS activity_title TEXT NOT NULL DEFAULT ''"
         )
         conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS parent_room_points (
+                parent_id                       TEXT NOT NULL REFERENCES parents(parent_id) ON DELETE CASCADE,
+                room_id                         TEXT NOT NULL,
+                room_name                       TEXT NOT NULL DEFAULT '',
+                display_nickname                TEXT NOT NULL DEFAULT '',
+                wx_nickname                     TEXT NOT NULL DEFAULT '',
+                student_name                    TEXT NOT NULL DEFAULT '',
+                grade                           TEXT NOT NULL DEFAULT '',
+                shuoti_count                    INT NOT NULL DEFAULT 0,
+                shuoti_points                   INT NOT NULL DEFAULT 0,
+                meiriyishi_count                INT NOT NULL DEFAULT 0,
+                meiriyishi_points               INT NOT NULL DEFAULT 0,
+                live_share_count                INT NOT NULL DEFAULT 0,
+                live_share_points               INT NOT NULL DEFAULT 0,
+                live_review_count               INT NOT NULL DEFAULT 0,
+                live_review_points              INT NOT NULL DEFAULT 0,
+                today_points                    INT NOT NULL DEFAULT 0,
+                week_points                     INT NOT NULL DEFAULT 0,
+                month_points                    INT NOT NULL DEFAULT 0,
+                total_points                    INT NOT NULL DEFAULT 0,
+                points_source_summary           TEXT NOT NULL DEFAULT '',
+                last_checkin_at                 TIMESTAMPTZ,
+                feishu_room_summary_record_id   TEXT UNIQUE,
+                feishu_need_sync                BOOLEAN NOT NULL DEFAULT TRUE,
+                feishu_synced_at                TIMESTAMPTZ,
+                created_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (parent_id, room_id)
+            )
+            """
+        )
+        conn.execute(
             "ALTER TABLE activity_templates DROP CONSTRAINT IF EXISTS activity_templates_dedup_scope_check"
         )
         conn.execute(

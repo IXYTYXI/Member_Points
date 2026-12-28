@@ -8,6 +8,7 @@
 - **动态模板与连续汉字匹配**：支持在飞书《打卡模板与规则配置表》动态调整四类活动（说题打卡、每日一识、直播分享、直播心得）模板、关键词与连续相同汉字数阈值。
 - **同日 FIFO 图文视频配对**：兼容微信群大视频延迟上传、客户端时间戳倒挂、先连发多条文字再连传多个视频等真实场景；说题打卡直接按解密元数据统计不同视频个数，免除大视频下载与上传开销。
 - **机器初判与运营人工复核物理隔离**：飞书《积分明细表》与《家长积分汇总表》自动建立双向关联；机器回写绝不覆盖人工复核列，人工改判自动捕获飞书修改人并追加写入 PostgreSQL `point_audit_logs` 不可变审计表，实时重算当日/本周/累计总积分。
+- **分群家长积分榜（直接截图发榜）**：同步维护 `parent_room_points` 与飞书《分群家长积分榜》，同一家长若在多个群打卡会在对应群下分别出现，严格只统计该家长在**本群获得**的积分并优先展示其本群昵称，仅保留本群有积分的活跃家长。
 
 ### 积分系统常用命令
 
@@ -15,19 +16,22 @@
 # 1. 初始化 PostgreSQL 表结构（sql/001_init_member_points.sql）、默认模板及群清单
 python3 -m member_points init-db --import-rooms-tsv docs/zhoulaoshi_在群清单.tsv
 
-# 2. 在目标飞书多维表格一键建齐 3 张核心业务表及双向关联列
+# 2. 在目标飞书多维表格一键建齐 4 张核心业务表（含《分群家长积分榜》）及双向关联列
 python3 -m member_points setup-feishu --base-token <FEISHU_BASE_TOKEN>
 
-# 3. 执行增量同步闭环（拉取飞书模板 -> 拉取企微存档入库计分 -> 捕获飞书人工改判 -> 批量推送汇总与明细）
+# 3. 执行增量同步闭环（拉取飞书模板 -> 拉取企微存档入库计分 -> 捕获飞书人工改判 -> 批量推送汇总、分群榜与明细）
 python3 -m member_points run-sync
 
 # 4. 修改模板或计分规则后，基于 PostgreSQL 已归档消息重算积分，保留人工复核及审计历史
 python3 -m member_points reprocess-raw
 
-# 5. 运行全套单元测试
+# 5. 基于现有打卡明细回填分群家长积分汇总表
+python3 -m member_points backfill-room-points
+
+# 6. 运行全套单元测试
 python3 -m unittest discover -s tests -v
 
-# 6. 在 Linux 服务器安装并启用每 10 分钟自动同步 systemd 定时器
+# 7. 在 Linux 服务器安装并启用每 10 分钟自动同步 systemd 定时器
 sudo bash scripts/install_member_points_systemd.sh
 ```
 
