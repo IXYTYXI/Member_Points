@@ -818,6 +818,7 @@ class FeishuPointsSyncService:
         count = 0
         now_dt = datetime.now(timezone.utc)
         to_create: list[tuple[CheckinRecord, dict[str, Any]]] = []
+        to_update: list[tuple[CheckinRecord, dict[str, Any]]] = []
 
         for rec in dirty:
             if rec.id is None:
@@ -874,18 +875,44 @@ class FeishuPointsSyncService:
             )
 
             if not is_new and rec.feishu_detail_record_id:
-                self.bitable.update_record(
-                    self.base_token,
-                    self.detail_table_id,
-                    rec.feishu_detail_record_id,
-                    fields,
-                )
-                self.repo.mark_checkin_feishu_synced(
-                    rec.id, rec.feishu_detail_record_id, now_dt
-                )
-                count += 1
+                to_update.append((rec, fields))
             else:
                 to_create.append((rec, fields))
+
+        if to_update:
+            if hasattr(self.bitable, "batch_update_records"):
+                for i in range(0, len(to_update), 100):
+                    chunk = to_update[i : i + 100]
+                    self.bitable.batch_update_records(
+                        self.base_token,
+                        self.detail_table_id,
+                        [
+                            {
+                                "record_id": rec.feishu_detail_record_id,
+                                "fields": f,
+                            }
+                            for rec, f in chunk
+                        ],
+                    )
+                    for rec, _ in chunk:
+                        if rec.id is not None and rec.feishu_detail_record_id:
+                            self.repo.mark_checkin_feishu_synced(
+                                rec.id, rec.feishu_detail_record_id, now_dt
+                            )
+                            count += 1
+            else:
+                for rec, fields in to_update:
+                    assert rec.id is not None and rec.feishu_detail_record_id is not None
+                    self.bitable.update_record(
+                        self.base_token,
+                        self.detail_table_id,
+                        rec.feishu_detail_record_id,
+                        fields,
+                    )
+                    self.repo.mark_checkin_feishu_synced(
+                        rec.id, rec.feishu_detail_record_id, now_dt
+                    )
+                    count += 1
 
         if to_create and hasattr(self.bitable, "batch_create_records"):
             for i in range(0, len(to_create), 100):
