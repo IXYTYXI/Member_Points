@@ -13,8 +13,8 @@
 ### 积分系统常用命令
 
 ```bash
-# 1. 初始化 PostgreSQL 表结构（sql/001_init_member_points.sql）、默认模板及群清单
-python3 -m member_points init-db --import-rooms-tsv docs/zhoulaoshi_在群清单.tsv
+# 1. 初始化 PostgreSQL 表结构（sql/001_init_member_points.sql）、默认模板及本项目专属群清单
+python3 -m member_points init-db --import-rooms-tsv config/member_points_rooms.tsv
 
 # 2. 在目标飞书多维表格一键建齐 4 张核心业务表（含《分群家长积分榜》）及双向关联列
 python3 -m member_points setup-feishu --base-token <FEISHU_BASE_TOKEN>

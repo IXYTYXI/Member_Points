@@ -18,6 +18,7 @@ class MemberPointsConfig:
     database_url: str
     media_archive_dir: Path
     merge_window_seconds: int = 180
+    rooms_file: Path | None = None
     feishu_base_token: str | None = None
     feishu_template_table_id: str | None = None
     feishu_detail_table_id: str | None = None
@@ -37,6 +38,12 @@ class MemberPointsConfig:
             or "./media_archive"
         )
         merge_win = int(os.environ.get("MEMBER_POINTS_MERGE_WINDOW_SECONDS", "180"))
+        rooms_raw = os.environ.get("MEMBER_POINTS_ROOMS_FILE", "").strip()
+        if rooms_raw:
+            rooms_file: Path | None = Path(rooms_raw).expanduser()
+        else:
+            default_rooms = Path(__file__).resolve().parent.parent / "config" / "member_points_rooms.tsv"
+            rooms_file = default_rooms if default_rooms.is_file() else None
         base_token = (
             os.environ.get("FEISHU_POINTS_BASE_TOKEN", "").strip()
             or os.environ.get("FEISHU_BITABLE_APP_TOKEN", "").strip()
@@ -46,6 +53,7 @@ class MemberPointsConfig:
             database_url=db_url,
             media_archive_dir=Path(archive_raw).expanduser(),
             merge_window_seconds=max(0, merge_win),
+            rooms_file=rooms_file,
             feishu_base_token=base_token,
             feishu_template_table_id=os.environ.get("FEISHU_POINTS_TEMPLATE_TABLE_ID", "").strip() or None,
             feishu_detail_table_id=os.environ.get("FEISHU_POINTS_DETAIL_TABLE_ID", "").strip() or None,

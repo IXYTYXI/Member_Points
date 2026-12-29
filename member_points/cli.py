@@ -2,8 +2,8 @@
 周老师铁粉积分系统 CLI 编排入口。
 
 用法示例：
-  # 1) 初始化 PostgreSQL 表结构、默认模板及周老师群清单
-  python -m member_points init-db --import-rooms-tsv docs/zhoulaoshi_在群清单.tsv
+  # 1) 初始化 PostgreSQL 表结构、默认模板及本项目专属群清单
+  python -m member_points init-db --import-rooms-tsv config/member_points_rooms.tsv
 
   # 2) 在飞书多维表格中自动创建 3 张核心业务表及双向关联字段
   python -m member_points setup-feishu --base-token <FEISHU_BASE_TOKEN>
@@ -22,6 +22,7 @@ from typing import Any
 from member_points.bootstrap import (
     import_rooms_from_tsv,
     seed_default_templates_if_empty,
+    sync_rooms_from_tsv,
 )
 from member_points.config import MemberPointsConfig
 from member_points.engine import PointsEngine
@@ -52,8 +53,9 @@ def cmd_init_db(args: argparse.Namespace) -> int:
         repo.apply_schema_file(sql_path)
         seeded = seed_default_templates_if_empty(repo)
         rooms_imported = 0
-        if args.import_rooms_tsv:
-            rooms_imported = import_rooms_from_tsv(repo, Path(args.import_rooms_tsv))
+        rooms_path = Path(args.import_rooms_tsv) if args.import_rooms_tsv else cfg.rooms_file
+        if rooms_path and rooms_path.is_file():
+            rooms_imported = import_rooms_from_tsv(repo, rooms_path)
         print(
             json.dumps(
                 {
@@ -132,6 +134,8 @@ def cmd_run_sync(args: argparse.Namespace) -> int:
             "dry_run": bool(args.dry_run),
             "reference_date": today_sh.isoformat(),
         }
+        if not args.dry_run and mp_cfg.rooms_file and mp_cfg.rooms_file.is_file():
+            summary["rooms_file_sync"] = sync_rooms_from_tsv(repo, mp_cfg.rooms_file)
 
         feishu_svc: FeishuPointsSyncService | None = None
         if not args.skip_feishu and mp_cfg.feishu_base_token:
@@ -277,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--import-rooms-tsv",
         type=str,
         default=None,
-        help="导入群白名单 TSV 文件（如 docs/zhoulaoshi_在群清单.tsv）",
+        help="导入项目专属群白名单 TSV 文件（默认读取 MEMBER_POINTS_ROOMS_FILE 或 config/member_points_rooms.tsv）",
     )
 
     p_fs = sub.add_parser("setup-feishu", help="在飞书多维表格一键创建 3 张核心表与双向关联列")

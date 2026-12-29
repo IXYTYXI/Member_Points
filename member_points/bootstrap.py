@@ -77,24 +77,76 @@ def seed_default_templates_if_empty(repo: PointsRepository) -> int:
     return len(defaults)
 
 
-def import_rooms_from_tsv(repo: PointsRepository, tsv_path: Path) -> int:
-    """
-    从 docs/zhoulaoshi_在群清单.tsv 或 config/room_name_map*.tsv 导入群配置并自动分类群类型。
-    """
+def parse_rooms_tsv(tsv_path: Path) -> list[tuple[str, str]]:
+    """解析群清单 TSV 文件，返回 [(room_id, room_name), ...]（支持 # 注释行）。"""
     if not tsv_path.is_file():
         raise FileNotFoundError(f"群清单文件不存在: {tsv_path}")
 
-    imported = 0
+    seen: dict[str, str] = {}
     for raw_line in tsv_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split("\t") if "\t" in line else line.split(",")
+        parts = raw_line.split("\t") if "\t" in raw_line else line.split(",")
         rid = parts[0].strip()
         if not rid or rid in ("chat_id", "roomid", "room_id"):
             continue
         rname = parts[1].strip() if len(parts) > 1 else ""
+        seen[rid] = rname
+    return list(seen.items())
+
+
+def import_rooms_from_tsv(repo: PointsRepository, tsv_path: Path) -> int:
+    """
+    从 config/member_points_rooms.tsv 导入群配置并自动分类群类型（增量启用）。
+    """
+    entries = parse_rooms_tsv(tsv_path)
+    for rid, rname in entries:
         room_cfg = infer_room_config_from_name(rid, rname)
         repo.upsert_room(room_cfg)
-        imported += 1
-    return imported
+    return len(entries)
+
+
+def sync_rooms_from_tsv(repo: PointsRepository, tsv_path: Path) -> dict[str, int]:
+    """
+    以项目独立群文件（如 config/member_points_rooms.tsv）为准同步监控群白名单：
+    - 文件中存在的群自动启用（新增或更新群名/群类型）；
+    - 已在数据库中启用但从文件中移除（或被 # 注释）的群自动置为 is_active=False（保留历史打卡数据）；
+    - 若文件为空（0 个有效群），跳过停用动作以防误清空。
+    """
+    entries = parse_rooms_tsv(tsv_path)
+    if not entries:
+        return {"active_rooms": 0, "upserted": 0, "deactivated": 0}
+
+    current_active = repo.get_active_rooms()
+    desired_ids: set[str] = set()
+    upserted = 0
+
+    for rid, rname in entries:
+        desired_ids.add(rid)
+        inferred = infer_room_config_from_name(rid, rname)
+        existing = current_active.get(rid)
+        if existing is not None and not rname and existing.room_name:
+            inferred = infer_room_config_from_name(rid, existing.room_name)
+        if (
+            existing is None
+            or existing.room_name != inferred.room_name
+            or existing.room_type != inferred.room_type
+            or existing.grade_hint != inferred.grade_hint
+            or not existing.is_active
+        ):
+            repo.upsert_room(inferred)
+            upserted += 1
+
+    deactivated = 0
+    for rid, old_cfg in current_active.items():
+        if rid not in desired_ids:
+            old_cfg.is_active = False
+            repo.upsert_room(old_cfg)
+            deactivated += 1
+
+    return {
+        "active_rooms": len(desired_ids),
+        "upserted": upserted,
+        "deactivated": deactivated,
+    }

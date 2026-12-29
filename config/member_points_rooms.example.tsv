@@ -1,0 +1,6 @@
+# 周老师铁粉积分系统 - 专属监控微信群清单（独立于 docs/zhoulaoshi_在群清单.tsv 总记录）
+# 格式：chat_id<TAB>群名称（支持 # 开头注释某一行以暂停该群积分统计）
+# 复制为 config/member_points_rooms.tsv 后填写真实群 ID，run-sync 会自动与数据库 wecom_rooms 保持一致。
+chat_id	群名称
+wrcJImbgAA_example_shuoti_1	【小学】洋葱说题打卡群
+wrcJImbgAA_example_grade3_1	洋葱学园三年级会员群-群1

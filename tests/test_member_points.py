@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from member_points.bootstrap import seed_default_templates_if_empty
+from member_points.bootstrap import (
+    seed_default_templates_if_empty,
+    sync_rooms_from_tsv,
+)
 from member_points.engine import PointsEngine
 from member_points.feishu_sync import FeishuPointsSyncService
 from member_points.ingestor import ArchiveIngestor, LocalMediaArchiver
@@ -1272,6 +1275,31 @@ class TestMemberPointsAcceptance(unittest.TestCase):
         self.assertEqual(
             fake_bitable.tables["tbl_room_sum"][0]["fields"]["本群累计积分"], 5
         )
+
+    def test_sync_rooms_from_standalone_tsv_activates_and_deactivates_rooms(
+        self,
+    ) -> None:
+        """独立群白名单文件同步测试：新增行自动启用、注释或移除行自动停用监控且不影响历史数据。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tsv_file = Path(tmpdir) / "member_points_rooms.tsv"
+            tsv_file.write_text(
+                "# 项目专属监控群清单\n"
+                "chat_id\t群名称\n"
+                "room_shuoti\t【小学】洋葱说题打卡群\n"
+                "room_new_g4\t洋葱学园四年级会员群-群2\n"
+                "# room_grade3\t洋葱学园三年级会员群-群1\n",
+                encoding="utf-8",
+            )
+            stats = sync_rooms_from_tsv(self.repo, tsv_file)
+            self.assertEqual(stats["active_rooms"], 2)
+            self.assertEqual(stats["deactivated"], 1)
+
+            active = self.repo.get_active_rooms()
+            self.assertIn("room_shuoti", active)
+            self.assertIn("room_new_g4", active)
+            self.assertNotIn("room_grade3", active)
+            self.assertEqual(active["room_new_g4"].room_type, RoomType.MEIRIYISHI)
+            self.assertEqual(active["room_new_g4"].grade_hint, "四年级")
 
 
 if __name__ == "__main__":

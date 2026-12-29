@@ -12,6 +12,7 @@ logs/
 # 真实 roomid/群名、sender/昵称勿入库；用 *.example.tsv 为模板本地复制
 config/room_name_map.tsv
 config/room_name_map_*.tsv
+config/member_points_rooms.tsv
 config/sender_name_map.tsv
 config/keyword_watch.txt
 # docs 下为真实人员/群清单（PII），勿入库
