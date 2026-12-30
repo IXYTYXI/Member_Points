@@ -180,6 +180,11 @@ def reprocess_raw(
                     existing_record=rec,
                     reference_date=reference_date,
                 )
+                if (primary.raw_payload or {}).get("source") == "legacy_video_bitable":
+                    transcript_note = str((primary.raw_payload or {}).get("display_note") or "").strip()
+                    if transcript_note:
+                        rec.raw_text = transcript_note
+                    rec.auto_reason = "12-10~12-15历史说题视频回补（待人工核验通过后计10分）"
 
             if rec.manual_status != ManualStatus.NONE:
                 tpl = replay.templates.get(rec.matched_template_id)

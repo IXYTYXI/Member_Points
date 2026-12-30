@@ -149,7 +149,7 @@ def infer_room_config_from_name(room_id: str, room_name: str) -> RoomConfig:
     m_grade = _GRADE_RE.search(nm)
     grade_hint = _GRADE_NORMALIZE.get(m_grade.group(1), m_grade.group(1)) if m_grade else ""
 
-    if "说题" in nm:
+    if "说题" in nm or "做学霸" in nm:
         rtype = RoomType.SHUOTI
     elif "每日一识" in nm or grade_hint:
         rtype = RoomType.MEIRIYISHI
@@ -300,7 +300,7 @@ def evaluate_message_against_templates(
     if has_media and not clean_text:
         inferred_action = (
             ActionType.SHUOTI
-            if room_type == RoomType.SHUOTI
+            if (room_type == RoomType.SHUOTI or (has_video and room_type == RoomType.GENERAL))
             else (ActionType.MEIRIYISHI if room_type == RoomType.MEIRIYISHI else ActionType.UNKNOWN)
         )
         return MatchEvaluation(
